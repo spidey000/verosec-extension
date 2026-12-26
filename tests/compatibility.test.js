@@ -239,6 +239,43 @@ function playback(context) {
   `);
 }
 
+for (const scenario of ['guardar', 'cancelar', 'cambiar llamada', 'Escape']) {
+  test(`selección manual: ${scenario}`, async () => {
+    const context = worker(); playback(context);
+    const result = await run(context, `
+      (async () => {
+        chrome.tabs.sendMessage = async (_, message) => { sentOrders.push(message); return {ok:true}; };
+        await event('selection');
+        await event('manifest');
+        await action('START_ROW_PICK');
+        const requestId = (await getActiveMedia()).rowPick;
+        if ('${scenario}' === 'cancelar') {
+          await panelAction({type:'CANCEL_ROW_PICK',environment:'dev',tabId:1,streamId:'demo',requestId});
+        }
+        if ('${scenario}' === 'cambiar llamada') {
+          const other = {streamId:'other', selectionSequence:2, url:url.replace('/demo/', '/other/')};
+          await event('selection', other);
+          await event('manifest', other);
+        }
+        deliver({type:'verint-row-picked', requestId, ...('${scenario}' === 'Escape' ?
+          {cancelled:true} : {fields:{call_id:'123', ani:'600000002', audio_start_time:'26/12/2026 19:42:58'}})});
+        await playerEvents.get(1);
+        if ('${scenario}' === 'guardar') await event('metadata', {fields:{call_id:'auto'}});
+        const state = await getActiveMedia();
+        return {metadata:state.callMetadata, picking:state.rowPick, stream:state.active.streamId,
+          filename:state.active.suggestedName, lastOrder:sentOrders.at(-1).type};
+      })();
+    `);
+    assert.equal(result.picking, undefined);
+    assert.equal(result.stream, scenario === 'cambiar llamada' ? 'other' : 'demo');
+    assert.equal(result.lastOrder, 'verint-stop-row-pick');
+    if (scenario === 'guardar') {
+      assert.equal(result.metadata.call_id, '123');
+      assert.equal(result.filename, '20261226-194258_600000002');
+    } else assert.equal(result.metadata, null);
+  });
+}
+
 test('la extensión solo captura en Verint, incluso si un iframe válido está en otra web', async () => {
   const manifest = JSON.parse(read('manifest.json'));
   const expectedMatches = [

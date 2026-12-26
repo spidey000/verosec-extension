@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Verint Audio a Verosec",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "minimum_chrome_version": "120",
   "description": "Recupera llamadas de Verint, las encola en Verosec y muestra su seguimiento en un panel lateral.",
   "permissions": ["activeTab", "scripting", "storage", "alarms", "offscreen", "sidePanel", "downloads", "tabCapture"],

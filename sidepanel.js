@@ -3,6 +3,7 @@ const $ = id => document.getElementById(id);
 const madridDate = new Intl.DateTimeFormat('es-ES', {timeZone:'Europe/Madrid', day:'2-digit', month:'2-digit', hour:'2-digit', minute:'2-digit'});
 const callJobs = new Map(), pendingOperations = new Set(), pendingRecordings = new Set();
 let environment, API, state = {active:null, operations:[]}, stateRequest = 0, selection = 0;
+let changingRowPick = false;
 let tab = 'active', view = 'list', historyItems = null, historyLoading = false, listMarkup;
 let detailId = null, detailData = null, detailQueue = null, detailRequest = null, detailTimer = null, detailStateMarkup, estimateTimer = null;
 
@@ -168,6 +169,11 @@ async function refreshState() {
       clearCallProgress();
       showStatus('upload-status');
       showStatus('download-status');
+      $('call-metadata').open = false;
+      showStatus('row-pick-status');
+    } else if (state.rowPick && !fresh.rowPick) {
+      showStatus('row-pick-status');
+      if (fresh.callMetadata) $('call-metadata').open = true;
     }
     state = fresh;
     renderActive();
@@ -196,9 +202,15 @@ function renderActive() {
   const fields = callMetadataRows(state.callMetadata);
   $('call-metadata').hidden = !fields;
   $('call-metadata-fields').innerHTML = fields;
-  $('unmatched-call').hidden = !active || Boolean(fields);
-  $('extract-btn').disabled = !active || Boolean(job);
-  $('download-btn').disabled = !active || Boolean(job);
+  const picking = Boolean(state.rowPick);
+  const pick = $('pick-row-btn');
+  pick.hidden = !active || Boolean(fields);
+  pick.disabled = Boolean(job) || changingRowPick;
+  pick.textContent = picking ? 'Cancelar selección' : 'Seleccionar fila';
+  $('unmatched-call').hidden = pick.hidden || picking;
+  if (picking && !changingRowPick) showStatus('row-pick-status', 'Haz clic en cualquier celda de la fila en Verint. Pulsa Esc para cancelar.');
+  $('extract-btn').disabled = !active || Boolean(job) || picking || changingRowPick;
+  $('download-btn').disabled = !active || Boolean(job) || picking || changingRowPick;
   $('previous-call').disabled = !active || Boolean(job);
   if (!active) {
     text.textContent = mediaMessages[state.mediaStatus] ?? mediaMessages.outside;
@@ -519,6 +531,25 @@ async function runCallAction(download) {
     refreshState();
   }
 }
+
+$('pick-row-btn').addEventListener('click', async () => {
+  const active = state.active;
+  if (!active || changingRowPick) return;
+  const {tabId, streamId} = active;
+  const requestId = state.rowPick;
+  changingRowPick = true;
+  showStatus('row-pick-status');
+  renderActive();
+  try {
+    await panelMessage(requestId ? 'CANCEL_ROW_PICK' : 'START_ROW_PICK', {tabId, streamId, requestId});
+  } catch (error) {
+    if (sameCall(active, state.active)) showStatus('row-pick-status', error.message, true);
+  } finally {
+    changingRowPick = false;
+    renderActive();
+    refreshState();
+  }
+});
 
 $('extract-btn').addEventListener('click', () => runCallAction(false));
 $('download-btn').addEventListener('click', () => runCallAction(true));
