@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Verosec</title>
   <link rel="stylesheet" href="sidepanel.css">
+  <script defer src="environments.js"></script>
   <script defer src="sidepanel.js"></script>
 </head>
 <body>
@@ -15,6 +16,20 @@
     <span id="health" aria-hidden="true"></span>
   </header>
   <main>
+    <details class="card">
+      <summary>Ajustes</summary>
+      <form id="environment-form">
+        <label for="environment">Entorno de VeroSec</label>
+        <select id="environment" disabled>
+          <option value="dev">Dev</option>
+          <option value="production">Producción</option>
+        </select>
+        <button class="secondary" type="submit" disabled>Guardar entorno</button>
+        <p id="environment-origin" class="small muted"></p>
+        <p class="small muted">El cambio solo afecta a los nuevos envíos. Los ya preparados conservan su destino.</p>
+        <p id="settings-status" role="status"></p>
+      </form>
+    </details>
     <section class="card">
       <p class="label">Llamada actual en Verint</p>
       <p id="active-text" class="small muted">Buscando el reproductor…</p>
@@ -30,7 +45,6 @@
     </nav>
     <section id="list-view">
       <div id="eval-list" class="list"><div class="empty">Cargando…</div></div>
-      <button id="load-more" class="secondary" type="button" hidden>Cargar más</button>
     </section>
     <article id="detail-view" hidden>
       <button id="back-btn" class="back" type="button" aria-label="Volver a la lista">←</button>

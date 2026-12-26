@@ -4,7 +4,7 @@
   "version": "2.1.0",
   "description": "Recupera llamadas de Verint, las encola en Verosec y muestra su seguimiento en un panel lateral.",
   "permissions": ["activeTab", "scripting", "storage", "alarms", "offscreen", "sidePanel"],
-  "host_permissions": ["https://verint15sd.sp.securitasdirect.local/*", "https://verint15sd.sp.securitasdirect.2.local/*", "https://*.vsdpro.local/*", "https://verosec-dev.sites.gg0099.top/*"],
+  "host_permissions": ["https://verint15sd.sp.securitasdirect.local/*", "https://verint15sd.sp.securitasdirect.2.local/*", "https://*.vsdpro.local/*", "https://verosec-dev.sites.gg0099.top/*", "https://verosec.sites.gg0099.top/*"],
   "background": {"service_worker": "background.js"},
   "side_panel": {"default_path": "sidepanel.html"},
   "action": {"default_title": "Abrir panel de Verosec"},

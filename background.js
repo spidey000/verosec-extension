@@ -1,9 +1,10 @@
-const API='https://verosec-dev.sites.gg0099.top',DB_NAME='verosec-extension',STORE='operations',ACTIVE=new Set(['uploaded','transcribing','transcribed','evaluating','queued','pending']),busyTabs=new Set();let dbPromise=null,pollTimer=null,pollInFlight=false,uploadRunning=false,panelOpen=false,offscreenCreating=null;
+importScripts('environments.js');
+const DB_NAME='verosec-extension',STORE='operations',ACTIVE=new Set(['uploaded','transcribing','transcribed','evaluating','queued','pending']),busyTabs=new Set();let dbPromise=null,pollTimer=null,pollInFlight=false,uploadRunning=false,panelOpen=false,offscreenCreating=null;
 chrome.sidePanel.setPanelBehavior({openPanelOnActionClick:true}).catch(()=>{});chrome.alarms.create('verosec-poll',{periodInMinutes:0.5});
 function openDb(){if(dbPromise)return dbPromise;dbPromise=new Promise((resolve,reject)=>{const r=indexedDB.open(DB_NAME,1);r.onupgradeneeded=()=>{if(!r.result.objectStoreNames.contains(STORE))r.result.createObjectStore(STORE,{keyPath:'uploadKey'});};r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});return dbPromise;}
 function tx(mode,fn){return openDb().then(db=>new Promise((resolve,reject)=>{const t=db.transaction(STORE,mode),s=t.objectStore(STORE);let result;try{result=fn(s);}catch(e){t.abort();reject(e);return;}t.oncomplete=()=>resolve(result?.result!==undefined?result.result:result);t.onerror=()=>reject(t.error);t.onabort=()=>reject(t.error);}));}
 async function putOp(op){await tx('readwrite',s=>s.put(op));}async function getOps(){return(await tx('readonly',s=>s.getAll()))||[];}async function getOp(key){return await tx('readonly',s=>s.get(key));}async function updateOp(key,patch){const op=await getOp(key);if(!op)return null;Object.assign(op,patch);await putOp(op);return op;}
-function stripOp(op){const{audioBlob,...rest}=op;return rest;}
+function stripOp(op){const{audioBlob,...rest}=op;return {...rest, canRetry:op.state==='error'&&!op.evaluationId&&!op.uncertain&&Boolean(audioBlob)};}
 function streamIdFromUrl(url){const m=String(url).match(/\/streamer\/([^/]+)/i);return m?m[1]:'';}function attr(source,name){const m=String(source||'').match(new RegExp(name+'="([^"]*)"','i'));return m?m[1]:'';}function isoSeconds(v){const m=String(v||'').match(/^PT(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?$/i);return m?Number(m[1]||0)*3600+Number(m[2]||0)*60+Number(m[3]||0):null;}function fillTemplate(t,r,n,time){return t.replaceAll('$RepresentationID$',r).replaceAll('$Number$',String(n)).replaceAll('$Time$',String(time));}
 function parseDash(xml,manifestUrl,authorization){const mpdTag=xml.match(/<MPD\b[^>]*>/i),representationTag=xml.match(/<Representation\b[^>]*>/i),templates=[...xml.matchAll(/<SegmentTemplate\b[^>]*>/gi)].map(m=>m[0]),templateTag=templates.find(t=>attr(t,'media')&&attr(t,'initialization'));if(!mpdTag||!representationTag||!templateTag)throw new Error('Manifiesto DASH no compatible.');const representation=attr(representationTag[0],'id'),media=attr(templateTag,'media'),initialization=attr(templateTag,'initialization'),timescale=Number(attr(templateTag,'timescale')||1),startNumber=Number(attr(templateTag,'startNumber')||1),totalSeconds=isoSeconds(attr(mpdTag[0],'mediaPresentationDuration')),totalTicks=totalSeconds==null?null:totalSeconds*timescale,initUrl=new URL(fillTemplate(initialization,representation,startNumber,0),manifestUrl).href,fragmentUrls=[],sTags=[...xml.matchAll(/<S\b([^>]*)>/gi)].map(m=>m[1]);let nextNumber=startNumber,currentTime=0;if(sTags.length){for(const tag of sTags){const duration=Number(attr(tag,'d')),explicitTime=attr(tag,'t');if(explicitTime)currentTime=Number(explicitTime);let repeats=attr(tag,'r')===''?0:Number(attr(tag,'r'));if(!Number.isFinite(duration)||duration<=0)throw new Error('Segmento DASH sin duración.');if(repeats<0){if(totalTicks==null)throw new Error('No se puede calcular el último fragmento.');repeats=Math.max(0,Math.ceil((totalTicks-currentTime)/duration)-1);}for(let i=0;i<=repeats;i++){fragmentUrls.push(new URL(fillTemplate(media,representation,nextNumber++,currentTime),manifestUrl).href);currentTime+=duration;}}}else{const duration=Number(attr(templateTag,'duration'));if(!duration||totalTicks==null)throw new Error('No se puede calcular el número de fragmentos.');const count=Math.ceil(totalTicks/duration);for(let i=0;i<count;i++)fragmentUrls.push(new URL(fillTemplate(media,representation,nextNumber++,i*duration),manifestUrl).href);}const streamId=streamIdFromUrl(manifestUrl);if(!streamId||!fragmentUrls.length)throw new Error('Manifiesto sin fragmentos recuperables.');return{manifestUrl,authorization,streamId,initUrl,fragmentUrls,totalSeconds};}
 function normalizePhone(v){const t=String(v??'').replace(/^(?:tel|sip):/i,''),d=t.replace(/\D/g,'');return d.length>=9&&d.length<=15?d:'';}function formatCallDate(v){let date;if(typeof v==='number'||/^\d{10,13}$/.test(String(v))){const n=Number(v);date=new Date(String(n).length===10?n*1000:n);}else{date=new Date(v);}if(!Number.isFinite(date.getTime()))return'';try{const p=Object.fromEntries(new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/Madrid',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).formatToParts(date).filter(x=>x.type!=='literal').map(x=>[x.type,x.value]));return`${p.year}${p.month}${p.day}-${p.hour}${p.minute}${p.second}`;}catch{return'';}}
@@ -38,24 +39,228 @@ async function fetchBuffer(url, authorization) {
   }
 }
 async function assembleAudio(tabId,plan){const total=plan.fragmentUrls.length+1;let completed=0,lastPercent=-1;const parts=new Array(total),progress=()=>{const percent=Math.floor(completed/total*100);if(percent===lastPercent)return;lastPercent=percent;badge(tabId,percent+'%',`Descargando audio: ${completed}/${total}`);sendProgress(tabId,{stage:'downloading',percent,completed,total,message:`Descargando audio: ${completed}/${total} elementos`});};parts[0]=await fetchBuffer(plan.initUrl,plan.authorization);completed++;progress();let cursor=0;async function worker(){while(cursor<plan.fragmentUrls.length){const index=cursor++;parts[index+1]=await fetchBuffer(plan.fragmentUrls[index],plan.authorization);completed++;progress();}}await Promise.all(Array.from({length:Math.min(6,plan.fragmentUrls.length)},worker));const blob=new Blob(parts,{type:'audio/mp4'});if(blob.size>50*1024*1024)throw new Error('El audio supera el límite de 50 MiB de Verosec.');return blob;}
-async function fetchJson(path,options={}){const r=await fetch(API+path,{cache:'no-store',...options}),text=await r.text();let data={};try{data=JSON.parse(text);}catch{}return{ok:r.ok,status:r.status,data};}
-async function byUploadKey(key){return fetchJson('/api/evaluations/by-upload-key',{headers:{'Idempotency-Key':key}});}
+async function fetchJson(environment,path,options={}){const r=await fetch(ENVIRONMENTS[environment].origin+path,{cache:'no-store',...options}),text=await r.text();let data={};try{data=JSON.parse(text);}catch{}return{ok:r.ok,status:r.status,data};}
 async function confirmUpload(op,data){const patch={evaluationId:data.id,status:data.status||'uploaded',queueState:data.queue_state??null,position:data.position??null,runGeneration:data.run_generation??null,score:data.score??null,errorMessage:data.error_message??null,state:'uploaded',audioBlob:null,updatedAt:Date.now(),lastSyncAt:Date.now()};await updateOp(op.uploadKey,patch);broadcast({type:'STATE_UPDATED'});resumePolling();}
-async function retryLater(op,message){const attempts=(op.attempts||0)+1,delay=Math.min(60000,2000*Math.pow(2,Math.min(attempts,5)));await updateOp(op.uploadKey,{state:'prepared',attempts,nextRetryAt:Date.now()+delay,errorMessage:message,updatedAt:Date.now()});broadcast({type:'STATE_UPDATED'});setTimeout(processUploads,delay+100);}
-async function uploadOperation(op){if(op.state==='uploading'){const found=await byUploadKey(op.uploadKey);if(found.ok){await confirmUpload(op,found.data);return;}if(found.status===410){await updateOp(op.uploadKey,{state:'error',errorMessage:'La subida fue retirada.',updatedAt:Date.now()});broadcast({type:'STATE_UPDATED'});return;}if(found.status!==404){await retryLater(op,found.data.detail||`HTTP ${found.status} al comprobar la subida.`);return;}}
- if(!op.audioBlob){await updateOp(op.uploadKey,{state:'error',errorMessage:'No se conserva el audio temporal para reintentar.',updatedAt:Date.now()});broadcast({type:'STATE_UPDATED'});return;}
- await updateOp(op.uploadKey,{state:'uploading',attempts:(op.attempts||0)+1,nextRetryAt:0,updatedAt:Date.now()});
- const form=new FormData();form.append('file',op.audioBlob,`${op.userFilename}.mp4`);form.append('user_filename',op.userFilename);form.append('previous_call',op.previousCall?'true':'false');const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),120000);
- try{const r=await fetch(`${API}/api/upload`,{method:'POST',body:form,headers:{'Idempotency-Key':op.uploadKey},signal:controller.signal}),text=await r.text();let data={};try{data=JSON.parse(text);}catch{}if(r.ok&&data.id){await confirmUpload(op,data);return;}if([400,409,410,413,422].includes(r.status)){await updateOp(op.uploadKey,{state:'error',errorMessage:data.detail||`HTTP ${r.status}`,updatedAt:Date.now()});broadcast({type:'STATE_UPDATED'});return;}await retryLater(op,data.detail||`HTTP ${r.status}`);}catch(e){await retryLater(op,e.name==='AbortError'?'Tiempo de espera agotado.':e.message);}finally{clearTimeout(timer);}}
+async function retryLater(op,message){const attempts=(op.attempts||0)+1,delay=Math.min(60000,2000*Math.pow(2,Math.min(attempts,5)));await updateOp(op.uploadKey,{state:'uploading',attempts,nextRetryAt:Date.now()+delay,errorMessage:message,updatedAt:Date.now()});broadcast({type:'STATE_UPDATED'});}
+async function failUpload(op, message, uncertain = false) {
+  await updateOp(op.uploadKey, {state:'error', errorMessage:message, uncertain, updatedAt:Date.now()});
+  broadcast({type:'STATE_UPDATED'});
+}
+
+async function uploadOperation(op) {
+  const environment = operationEnvironment(op);
+  const keyed = ENVIRONMENTS[environment].queue;
+  const uncertain = () => failUpload(op, 'No se pudo confirmar la subida. Comprueba el histórico antes de volver a enviar.', true);
+  const headers = keyed ? {'Idempotency-Key':op.uploadKey} : undefined;
+  if (op.state === 'uploading') {
+    if (!keyed) return uncertain();
+    let found;
+    try {
+      found = await fetchJson(environment, '/api/evaluations/by-upload-key', {headers});
+    } catch (error) {
+      return retryLater(op, error.message);
+    }
+    if (found.ok && found.data.id) return confirmUpload(op, found.data);
+    if (found.status === 410) return failUpload(op, 'La subida fue retirada.');
+    if (found.status !== 404) return retryLater(op, found.data.detail || `HTTP ${found.status} al comprobar la subida.`);
+  }
+  if (!op.audioBlob) return failUpload(op, 'No se conserva el audio temporal para reintentar.');
+  await updateOp(op.uploadKey, {state:'uploading', attempts:(op.attempts||0)+1, nextRetryAt:0, updatedAt:Date.now()});
+  const body = new FormData();
+  body.append('file', op.audioBlob, `${op.userFilename}.mp4`);
+  body.append('user_filename', op.userFilename);
+  body.append('previous_call', op.previousCall ? 'true' : 'false');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 120000);
+  let response;
+  try {
+    response = await fetchJson(environment, '/api/upload', {method:'POST', body, headers, signal:controller.signal});
+  } catch (error) {
+    return keyed ? retryLater(op, error.name === 'AbortError' ? 'Tiempo de espera agotado.' : error.message) : uncertain();
+  } finally {
+    clearTimeout(timer);
+  }
+  if (response.ok && response.data.id) return confirmUpload(op, response.data);
+  const message = response.data.detail || `HTTP ${response.status}`;
+  if ([400,409,410,413,422].includes(response.status)) return failUpload(op, message);
+  return keyed ? retryLater(op, message) : uncertain();
+}
 async function processUploads(){if(uploadRunning)return;uploadRunning=true;try{while(true){const ops=(await getOps()).filter(o=>['prepared','uploading'].includes(o.state)).sort((a,b)=>a.createdAt-b.createdAt);if(!ops.length)break;const now=Date.now(),op=ops.find(o=>!o.nextRetryAt||o.nextRetryAt<=now);if(!op){const next=Math.min(...ops.map(o=>o.nextRetryAt||now));setTimeout(processUploads,Math.max(1000,next-now));break;}await uploadOperation(op);}}finally{uploadRunning=false;}}
-async function handleTab(tabId){if(busyTabs.has(tabId))return;busyTabs.add(tabId);try{const state=await getTabState(tabId),plan=state?.plan;if(!plan)throw new Error('Abre una llamada en Verint y espera a que cargue el reproductor.');const existing=(await getOps()).find(o=>o.streamId===plan.streamId);if(existing){sendProgress(tabId,{stage:'done',percent:100,message:existing.evaluationId?`Esta llamada ya está en Verosec (#${existing.evaluationId}).`:'Esta llamada ya está en la cola de subida.',evaluationId:existing.evaluationId});return;}const m=state.metadata||{};let baseName=automaticName(m);if(!baseName)baseName=await requestName(tabId,plan,m);if(!baseName)throw new Error('Debes indicar la fecha y hora de la llamada y el teléfono del cliente.');sendProgress(tabId,{stage:'downloading',percent:0,message:'Preparando la descarga del audio.'});const blob=await assembleAudio(tabId,plan);const uploadKey=crypto.randomUUID(),op={uploadKey,streamId:plan.streamId,userFilename:baseName,previousCall:Boolean(state.previousCall),createdAt:Date.now(),updatedAt:Date.now(),state:'prepared',attempts:0,nextRetryAt:0,evaluationId:null,status:null,queueState:null,position:null,total:null,runGeneration:null,score:null,errorMessage:null,notifiedGeneration:null,deepseekAttempt:null,deepseekMaxAttempts:null,lastSyncAt:null,audioBlob:blob};await putOp(op);sendProgress(tabId,{stage:'done',percent:100,message:'Llamada preparada y añadida a la cola de subida.'});broadcast({type:'STATE_UPDATED'});processUploads();resumePolling();}catch(e){const message=e?.message||String(e);badge(tabId,'ERR',message);sendProgress(tabId,{stage:'error',message});throw e;}finally{busyTabs.delete(tabId);}}
-async function getActiveSummary(){const[tab]=await chrome.tabs.query({active:true,lastFocusedWindow:true});if(!tab?.id)return null;const s=await getTabState(tab.id);if(!s?.plan)return null;const m=s.metadata||{};return{tabId:tab.id,streamId:s.plan.streamId,fragments:s.plan.fragmentUrls.length,totalSeconds:s.plan.totalSeconds,suggestedName:automaticName(m),phone:m.phone||'',callDate:m.callDate||'',previousCall:Boolean(s.previousCall)};}
-async function getState(){const ops=(await getOps()).map(stripOp).sort((a,b)=>b.createdAt-a.createdAt);resumePolling();return{active:await getActiveSummary(),operations:ops};}
-function needsPolling(op){return op.evaluationId&&(ACTIVE.has(op.status)||op.queueState==='queued'||(op.status==='done'&&String(op.notifiedGeneration)!==String(op.runGeneration)));}
-async function pollOneMissing(op){const sr=await fetchJson(`/api/evaluations/${encodeURIComponent(op.evaluationId)}/status`);if(sr.status===404){op.state='error';op.status='error';op.errorMessage='La evaluación ya no existe o fue retirada.';op.updatedAt=Date.now();await putOp(op);return true;}if(sr.ok){op.status=sr.data.status||op.status;op.errorMessage=sr.data.error_message??op.errorMessage;op.runGeneration=sr.data.run_generation??op.runGeneration;op.lastSyncAt=Date.now();await putOp(op);return true;}return false;}
-async function pollLoop(){pollTimer=null;if(pollInFlight)return;pollInFlight=true;let changed=false,more=false;const completed=[];try{const ops=(await getOps()).filter(needsPolling);for(let start=0;start<ops.length;start+=100){const batch=ops.slice(start,start+100),params=new URLSearchParams();batch.forEach(o=>params.append('ids',o.evaluationId));const r=await fetchJson('/api/evaluations/queue?'+params);if(!r.ok)continue;const byId=new Map((r.data.items||[]).map(i=>[String(i.id),i])),total=r.data.total??null;for(const op of batch){const item=byId.get(String(op.evaluationId));if(!item)continue;const before=JSON.stringify([op.status,op.queueState,op.position,op.runGeneration,op.score,op.errorMessage,op.notifiedGeneration]);op.status=item.status||op.status;op.queueState=item.queue_state??op.queueState;op.position=item.position??null;op.total=total;op.runGeneration=item.run_generation??op.runGeneration;op.errorMessage=item.error_message??op.errorMessage;op.deepseekAttempt=item.deepseek_attempt??op.deepseekAttempt;op.deepseekMaxAttempts=item.deepseek_max_attempts??op.deepseekMaxAttempts;op.updatedAt=Date.now();op.lastSyncAt=Date.now();if(op.status==='done'&&String(op.notifiedGeneration)!==String(op.runGeneration)){const rr=await fetchJson(`/api/evaluations/${encodeURIComponent(op.evaluationId)}/result`);if(rr.ok&&rr.data.status==='done'&&(rr.data.run_generation==null||String(rr.data.run_generation)===String(op.runGeneration))){op.score=rr.data.evaluation?.score??op.score;op.notifiedGeneration=op.runGeneration??1;op.state='done';op.errorMessage=null;completed.push(op);}else if(rr.ok&&rr.data.status!=='done'){op.status=rr.data.status;}}else if(op.status==='error'){op.state='error';}if(JSON.stringify([op.status,op.queueState,op.position,op.runGeneration,op.score,op.errorMessage,op.notifiedGeneration])!==before)changed=true;await putOp(op);}for(const id of r.data.missing_ids||[]){const op=batch.find(o=>String(o.evaluationId)===String(id));if(op&&await pollOneMissing(op))changed=true;}}const all=await getOps();more=all.some(needsPolling);}catch(e){console.warn('Error consultando la cola:',e);}finally{pollInFlight=false;}if(changed)broadcast({type:'STATE_UPDATED'});for(const op of completed)await playDoneSound();if(more)pollTimer=setTimeout(pollLoop,panelOpen?2000:30000);}
+async function confirmedCall(tabId, streamId) {
+  const [active] = await chrome.tabs.query({active:true, lastFocusedWindow:true});
+  const state = active?.id === tabId ? await getTabState(tabId) : null;
+  if (!state?.plan || state.plan.streamId !== streamId) {
+    throw new Error('La llamada activa cambió. Confirma la llamada que muestra el panel.');
+  }
+  return state;
+}
+
+async function handleTab({tabId, streamId, environment, previousCall}) {
+  if (busyTabs.has(tabId)) throw new Error('Ya se está preparando esta pestaña.');
+  busyTabs.add(tabId);
+  try {
+    if (environment !== await selectedEnvironment()) throw new Error('El entorno cambió. Confirma de nuevo.');
+    const {plan, metadata} = await confirmedCall(tabId, streamId);
+    const existing = (await getOps()).find(op => op.streamId === streamId && operationEnvironment(op) === environment);
+    if (existing) {
+      if (existing.state === 'error') throw new Error(existing.errorMessage || 'Revisa la operación en Mis llamadas.');
+      sendProgress(tabId, {stage:'done', percent:100, message:existing.evaluationId ? `Esta llamada ya está en Verosec (#${existing.evaluationId}).` : 'Esta llamada ya está en la cola de subida.'});
+      return;
+    }
+    const baseName = automaticName(metadata) || await requestName(tabId, plan, metadata || {});
+    if (!baseName) throw new Error('Debes indicar la fecha y hora de la llamada y el teléfono del cliente.');
+    await confirmedCall(tabId, streamId);
+    sendProgress(tabId, {stage:'downloading', percent:0, message:'Preparando la descarga del audio.'});
+    const audioBlob = await assembleAudio(tabId, plan);
+    const now = Date.now();
+    await putOp({uploadKey:crypto.randomUUID(), environment, streamId, userFilename:baseName, previousCall:Boolean(previousCall),
+      createdAt:now, updatedAt:now, state:'prepared', attempts:0, nextRetryAt:0, audioBlob});
+    sendProgress(tabId, {stage:'done', percent:100, message:'Llamada preparada y añadida a la cola de subida.'});
+    broadcast({type:'STATE_UPDATED'});
+    processUploads();
+  } finally { busyTabs.delete(tabId); }
+}
+async function getActiveSummary(){const[tab]=await chrome.tabs.query({active:true,lastFocusedWindow:true});if(!tab?.id)return null;const s=await getTabState(tab.id);if(!s?.plan)return null;const m=s.metadata||{};return{tabId:tab.id,streamId:s.plan.streamId,fragments:s.plan.fragmentUrls.length,totalSeconds:s.plan.totalSeconds,suggestedName:automaticName(m),phone:m.phone||'',callDate:m.callDate||''};}
+async function getState(environment) {
+  const ops = (await getOps()).filter(op => operationEnvironment(op) === environment);
+  return {active:await getActiveSummary(), operations:ops.map(stripOp).sort((a,b) => b.createdAt-a.createdAt)};
+}
+
+function needsPolling(op) {
+  return op.evaluationId && (ACTIVE.has(op.status) || (op.status === 'done' && op.state !== 'done'));
+}
+
+function evaluationPath(op) {
+  return `/api/evaluations/${encodeURIComponent(op.evaluationId)}`;
+}
+
+async function applyEvaluation(op, data, queueItem, total) {
+  const status = data.status;
+  const generation = data.run_generation ?? op.runGeneration ?? null;
+  const patch = {
+    status, runGeneration:generation, queueState:queueItem?.queue_state ?? null,
+    position:queueItem?.position ?? null, total:queueItem ? total : null,
+    errorMessage:data.error_message ?? null, deepseekAttempt:data.deepseek_attempt ?? null,
+    deepseekMaxAttempts:data.deepseek_max_attempts ?? null,
+    state:status === 'done' || status === 'error' ? status : 'uploaded',
+    score:data.evaluation?.score ?? data.score ?? null,
+  };
+  if (status === 'done' && operationEnvironment(op) === 'dev') {
+    const result = await fetchJson('dev', `${evaluationPath(op)}/result`);
+    if (!result.ok || result.data.status !== 'done' || (generation != null && result.data.run_generation !== generation)) {
+      patch.state = 'uploaded';
+    } else {
+      patch.score = result.data.evaluation?.score ?? patch.score;
+    }
+  }
+  if (Object.entries(patch).every(([key, value]) => (op[key] ?? null) === value)) return false;
+  await updateOp(op.uploadKey, {...patch, updatedAt:Date.now(), lastSyncAt:Date.now()});
+  broadcast({type:'STATE_UPDATED'});
+  if (patch.state === 'done' && (op.state !== 'done' || op.runGeneration !== generation)) await playDoneSound();
+  return true;
+}
+
+async function pollById(op, environment) {
+  const path = evaluationPath(op) + (ENVIRONMENTS[environment].queue ? '/status' : '');
+  const response = await fetchJson(environment, path);
+  if (response.status === 404) {
+    await applyEvaluation(op, {status:'error', error_message:'La evaluación ya no existe o fue retirada.'});
+  } else if (response.ok && response.data.status) {
+    await applyEvaluation(op, response.data);
+  }
+}
+
+async function pollLoop() {
+  pollTimer = null;
+  if (pollInFlight) return;
+  pollInFlight = true;
+  try {
+    const ops = (await getOps()).filter(needsPolling);
+    const dev = ops.filter(op => operationEnvironment(op) === 'dev');
+    for (let start = 0; start < dev.length; start += 100) {
+      const batch = dev.slice(start, start + 100);
+      const params = new URLSearchParams();
+      for (const op of batch) params.append('ids', op.evaluationId);
+      const response = await fetchJson('dev', `/api/evaluations/queue?${params}`);
+      if (!response.ok) continue;
+      const items = new Map((response.data.items || []).map(item => [String(item.id), item]));
+      const missing = new Set((response.data.missing_ids || []).map(String));
+      for (const op of batch) {
+        const id = String(op.evaluationId), item = items.get(id);
+        if (item) await applyEvaluation(op, item, item, response.data.total);
+        else if (missing.has(id)) await pollById(op, 'dev');
+      }
+    }
+    for (const op of ops) if (operationEnvironment(op) === 'production') await pollById(op, 'production');
+  } catch (error) {
+    console.warn('Error consultando evaluaciones:', error);
+  } finally {
+    pollInFlight = false;
+    if ((await getOps()).some(needsPolling) && !pollTimer) pollTimer = setTimeout(pollLoop, panelOpen ? 2000 : 30000);
+  }
+}
 function resumePolling(){if(pollTimer||pollInFlight)return;pollTimer=setTimeout(pollLoop,100);}
 async function playDoneSound(){try{const contexts=await chrome.runtime.getContexts({contextTypes:['OFFSCREEN_DOCUMENT']});if(!contexts.length){if(!offscreenCreating){offscreenCreating=chrome.offscreen.createDocument({url:'offscreen.html',reasons:['AUDIO_PLAYBACK'],justification:'Reproducir un aviso sonoro cuando termina una evaluación.'}).finally(()=>{offscreenCreating=null;});}await offscreenCreating;}await chrome.runtime.sendMessage({target:'offscreen',type:'PLAY_DONE'});}catch(e){console.warn('No se pudo reproducir el aviso sonoro:',e);}}
-async function retryEvaluation(id,action){const r=await fetchJson(`/api/evaluations/${encodeURIComponent(id)}/${action}`,{method:'POST'});if(!r.ok)throw new Error(r.data.detail||`HTTP ${r.status}`);const ops=await getOps(),op=ops.find(o=>String(o.evaluationId)===String(id));if(op){op.state='uploaded';op.status=r.data.status||(action==='transcribe'?'transcribing':'evaluating');op.errorMessage=null;op.runGeneration=r.data.run_generation??op.runGeneration;op.updatedAt=Date.now();await putOp(op);}broadcast({type:'STATE_UPDATED'});resumePolling();return r.data;}
-chrome.runtime.onMessage.addListener((message,sender,sendResponse)=>{if(!message||message.target==='offscreen')return;if(message.type==='GET_STATE'){getState().then(sendResponse).catch(e=>sendResponse({error:e.message,active:null,operations:[]}));return true;}if(message.type==='EXTRACT_ACTIVE'){chrome.tabs.query({active:true,lastFocusedWindow:true}).then(([tab])=>{if(!tab?.id)throw new Error('No hay una pestaña activa.');handleTab(tab.id).catch(e=>console.warn('Extracción fallida:',e.message));}).catch(e=>sendProgress(null,{stage:'error',message:e.message}));sendResponse({started:true});return false;}if(message.type==='SET_PREVIOUS_CALL'){chrome.tabs.query({active:true,lastFocusedWindow:true}).then(async([tab])=>{if(!tab?.id)return;const s=await getTabState(tab.id);if(s){s.previousCall=Boolean(message.value);await setTabState(tab.id,s);broadcast({type:'ACTIVE_UPDATED'});}});sendResponse({ok:true});return false;}if(message.type==='PANEL_OPEN'){panelOpen=true;resumePolling();sendResponse({ok:true});return false;}if(message.type==='PANEL_CLOSED'){panelOpen=false;sendResponse({ok:true});return false;}if(message.type==='RETRY_OPERATION'){getOp(message.uploadKey).then(async op=>{if(!op)throw new Error('Operación no encontrada.');if(!op.audioBlob&&!op.evaluationId)throw new Error('No se conserva el audio temporal.');await updateOp(op.uploadKey,{state:'prepared',nextRetryAt:0,errorMessage:null,updatedAt:Date.now()});broadcast({type:'STATE_UPDATED'});processUploads();sendResponse({ok:true});}).catch(e=>sendResponse({error:e.message}));return true;}if(message.type==='RETRY_EVALUATION'){retryEvaluation(message.id,message.action).then(data=>sendResponse({ok:true,data})).catch(e=>sendResponse({error:e.message}));return true;}const tabId=sender.tab&&sender.tab.id;if(tabId==null)return;if(message.type==='verint-manifest'){(async()=>{try{const previous=await getTabState(tabId),plan=parseDash(message.text,message.url,message.authorization),metadata=previous?.plan?.streamId===plan.streamId?(previous.metadata||{}):{};await setTabState(tabId,{plan,metadata,previousCall:previous?.previousCall||false});broadcast({type:'ACTIVE_UPDATED'});}catch(e){console.warn('No se pudo procesar el manifiesto:',e.message);}})();}else if(message.type==='verint-auth'){(async()=>{const s=await getTabState(tabId);if(s?.plan&&s.plan.streamId===streamIdFromUrl(message.url)&&message.authorization){s.plan.authorization=message.authorization;await setTabState(tabId,s);}})();}else if(message.type==='verint-metadata'){(async()=>{const s=await getTabState(tabId);if(!s?.plan)return;if(message.streamId&&s.plan.streamId&&message.streamId!==s.plan.streamId)return;const found=extractMetadata(message.text);s.metadata={...(s.metadata||{}),...found};await setTabState(tabId,s);broadcast({type:'ACTIVE_UPDATED'});})();}});
+async function panelAction(message) {
+  const environment = await selectedEnvironment();
+  if (message.environment !== environment) throw new Error('El entorno cambió. Abre de nuevo el panel.');
+  if (message.type === 'GET_STATE') return getState(environment);
+  if (message.type === 'PANEL_OPEN') {
+    panelOpen = true;
+    resumePolling();
+  } else if (message.type === 'PANEL_CLOSED') {
+    panelOpen = false;
+  } else if (message.type === 'EXTRACT_ACTIVE') {
+    await handleTab(message);
+  } else if (message.type === 'RETRY_OPERATION') {
+    const op = await getOp(message.uploadKey);
+    if (!op || operationEnvironment(op) !== environment || op.state !== 'error' || op.evaluationId || op.uncertain || !op.audioBlob) {
+      throw new Error('La subida no se puede reintentar.');
+    }
+    await updateOp(op.uploadKey, {state:'prepared', nextRetryAt:0, errorMessage:null, updatedAt:Date.now()});
+    broadcast({type:'STATE_UPDATED'});
+    processUploads();
+  } else if (message.type === 'RETRY_EVALUATION') {
+    if (!['evaluate','transcribe'].includes(message.action)) throw new Error('Acción no válida.');
+    const id = String(message.id);
+    const response = await fetchJson(environment, `/api/evaluations/${encodeURIComponent(id)}/${message.action}`, {method:'POST'});
+    if (!response.ok) throw new Error(response.data.detail || `HTTP ${response.status}`);
+    const op = (await getOps()).find(op => operationEnvironment(op) === environment && String(op.evaluationId) === id);
+    if (op) await updateOp(op.uploadKey, {
+      state:'uploaded', status:response.data.status || (message.action === 'transcribe' ? 'transcribing' : 'evaluating'),
+      queueState:null, position:null, total:null, errorMessage:null, updatedAt:Date.now(),
+    });
+    broadcast({type:'STATE_UPDATED'});
+    resumePolling();
+  }
+  return {ok:true};
+}
+
+async function recordPlayerEvent(message, tabId) {
+  const state = await getTabState(tabId);
+  if (message.type === 'verint-manifest') {
+    const plan = parseDash(message.text, message.url, message.authorization);
+    const metadata = state?.plan?.streamId === plan.streamId ? state.metadata : {};
+    await setTabState(tabId, {plan, metadata});
+    broadcast({type:'ACTIVE_UPDATED'});
+  } else if (message.type === 'verint-auth' && state?.plan && state.plan.streamId === streamIdFromUrl(message.url) && message.authorization) {
+    state.plan.authorization = message.authorization;
+    await setTabState(tabId, state);
+  } else if (message.type === 'verint-metadata' && state?.plan && message.streamId === state.plan.streamId) {
+    state.metadata = {...state.metadata, ...extractMetadata(message.text)};
+    await setTabState(tabId, state);
+    broadcast({type:'ACTIVE_UPDATED'});
+  }
+}
+
+chrome.runtime.onMessage.addListener((message,sender,sendResponse) => {
+  if (!message || message.target === 'offscreen') return;
+  if (sender.url === chrome.runtime.getURL('sidepanel.html')) {
+    panelAction(message).then(sendResponse, error => sendResponse({error:error.message}));
+    return true;
+  }
+  if (sender.tab?.id != null && ['verint-manifest','verint-auth','verint-metadata'].includes(message.type)) {
+    recordPlayerEvent(message, sender.tab.id).catch(error => console.warn('No se pudo leer el reproductor:', error.message));
+  }
+});
 chrome.tabs.onRemoved.addListener(id=>{tabKey(id).then(k=>chrome.storage.session.remove(k));});chrome.tabs.onUpdated.addListener((id,c)=>{if(c.status==='loading')tabKey(id).then(k=>chrome.storage.session.remove(k));});chrome.alarms.onAlarm.addListener(a=>{if(a.name==='verosec-poll'){resumePolling();processUploads();}});chrome.runtime.onInstalled.addListener(()=>{processUploads();resumePolling();});chrome.runtime.onStartup.addListener(()=>{processUploads();resumePolling();});processUploads();resumePolling();
