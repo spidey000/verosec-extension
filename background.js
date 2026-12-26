@@ -12,7 +12,31 @@ function sanitizeName(v){return String(v||'').replace(/\.mp4$/i,'').normalize('N
 async function requestName(tabId,plan,m){const suggestion=automaticName(m)||m?.phone||`verint-${plan.streamId.slice(0,20)}`,r=await chrome.scripting.executeScript({target:{tabId},args:[suggestion],func:s=>{const a=prompt('Nombre para Verosec: YYYYMMDD-HHmmss_telefono',s);return a==null?'':a;}});return sanitizeName(r[0]?.result);}
 async function tabKey(id){return'tab:'+id;}async function getTabState(id){const k=await tabKey(id);return(await chrome.storage.session.get(k))[k]||null;}async function setTabState(id,s){await chrome.storage.session.set({[await tabKey(id)]:s});}
 function broadcast(m){chrome.runtime.sendMessage(m).catch(()=>{});}function sendProgress(tabId,p){broadcast({type:'UPLOAD_PROGRESS',tabId,...p});}function badge(tabId,text,title){chrome.action.setBadgeBackgroundColor({tabId,color:'#C00000'}).catch(()=>{});chrome.action.setBadgeText({tabId,text}).catch(()=>{});if(title)chrome.action.setTitle({tabId,title}).catch(()=>{});}
-async function fetchBuffer(url,authorization){let last;for(let i=0;i<3;i++){try{const r=await fetch(url,{headers:authorization?{Authorization:authorization}:{},credentials:'omit',cache:'no-store'});if(!r.ok)throw new Error(`HTTP ${r.status} al descargar audio.`);return await r.arrayBuffer();}catch(e){last=e;if(i<2)await new Promise(x=>setTimeout(x,500*(i+1)));}}throw last||new Error('Error de descarga.');}
+async function fetchBuffer(url, authorization) {
+  const target = new URL(url);
+  const host = target.hostname;
+  if (target.protocol !== 'https:' || target.port || target.username || target.password ||
+      !(host === 'verint15sd.sp.securitasdirect.local' ||
+        host === 'verint15sd.sp.securitasdirect.2.local' ||
+        host === 'vsdpro.local' || host.endsWith('.vsdpro.local'))) {
+    throw new Error('Origen de audio no permitido.');
+  }
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const response = await fetch(target, {
+        headers: authorization ? {Authorization: authorization} : {},
+        credentials: 'omit',
+        cache: 'no-store',
+        redirect: 'error',
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status} al descargar audio.`);
+      return await response.arrayBuffer();
+    } catch (error) {
+      if (attempt === 2) throw error;
+      await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
+    }
+  }
+}
 async function assembleAudio(tabId,plan){const total=plan.fragmentUrls.length+1;let completed=0,lastPercent=-1;const parts=new Array(total),progress=()=>{const percent=Math.floor(completed/total*100);if(percent===lastPercent)return;lastPercent=percent;badge(tabId,percent+'%',`Descargando audio: ${completed}/${total}`);sendProgress(tabId,{stage:'downloading',percent,completed,total,message:`Descargando audio: ${completed}/${total} elementos`});};parts[0]=await fetchBuffer(plan.initUrl,plan.authorization);completed++;progress();let cursor=0;async function worker(){while(cursor<plan.fragmentUrls.length){const index=cursor++;parts[index+1]=await fetchBuffer(plan.fragmentUrls[index],plan.authorization);completed++;progress();}}await Promise.all(Array.from({length:Math.min(6,plan.fragmentUrls.length)},worker));const blob=new Blob(parts,{type:'audio/mp4'});if(blob.size>50*1024*1024)throw new Error('El audio supera el límite de 50 MiB de Verosec.');return blob;}
 async function fetchJson(path,options={}){const r=await fetch(API+path,{cache:'no-store',...options}),text=await r.text();let data={};try{data=JSON.parse(text);}catch{}return{ok:r.ok,status:r.status,data};}
 async function byUploadKey(key){return fetchJson('/api/evaluations/by-upload-key',{headers:{'Idempotency-Key':key}});}

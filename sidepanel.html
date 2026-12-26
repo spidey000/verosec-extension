@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Verosec</title>
+  <link rel="stylesheet" href="sidepanel.css">
+  <script defer src="sidepanel.js"></script>
+</head>
+<body>
+  <header>
+    <div class="logo" aria-hidden="true">V</div>
+    <h1>Verosec</h1>
+    <span id="version" role="status"></span>
+    <span id="health" aria-hidden="true"></span>
+  </header>
+  <main>
+    <section class="card">
+      <p class="label">Llamada actual en Verint</p>
+      <p id="active-text" class="small muted">Buscando el reproductor…</p>
+      <label class="toggle"><span>Llamada previa</span><input id="previous-call" type="checkbox" disabled></label>
+      <button id="extract-btn" class="primary" type="button" disabled>Extraer y encolar llamada</button>
+      <div id="progress-wrap" class="progress" hidden><div id="progress-bar"></div></div>
+      <p id="upload-status" class="status-line" role="status"></p>
+    </section>
+    <nav class="tabs" aria-label="Vistas de evaluaciones">
+      <button class="tab active" data-tab="active" type="button">En curso</button>
+      <button class="tab" data-tab="mine" type="button">Mis llamadas</button>
+      <button class="tab" data-tab="history" type="button">Histórico</button>
+    </nav>
+    <section id="list-view">
+      <div id="eval-list" class="list"><div class="empty">Cargando…</div></div>
+      <button id="load-more" class="secondary" type="button" hidden>Cargar más</button>
+    </section>
+    <article id="detail-view" hidden>
+      <button id="back-btn" class="back" type="button" aria-label="Volver a la lista">←</button>
+      <div id="detail-content"><div class="empty">Cargando evaluación…</div></div>
+    </article>
+  </main>
+</body>
+</html>
