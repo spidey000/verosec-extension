@@ -1,71 +1,186 @@
 const FIELD_LABELS={'0':'Llamada previa','1':'Cliente SD','2':'Habla con titular','3':'Ha recibido visita del experto','4':'Acuerdo comercial','5':'Por qué no instaló en visita','6':'Agente sondea precio anterior','7':'Agente sondea equipo visita','8':'Genera necesidad al cliente','9':'Explica beneficios del producto','10':'Justifica el precio','10.1':'SMS app gratis sin contratar','11':'Compara coste TC vs Técnico','12':'Speech de la venta','13':'Personaliza el presupuesto','14':'Rebate con argumentos','15':'Tipo de cierre','16':'Se da precio nuevo en la llamada','17':'Out result correcto?','18':'Out Result correcto','18.1':'Explicación argumentada de la respuesta en 18'},FIELD_ORDER=Object.keys(FIELD_LABELS).sort((a,b)=>Number(a)-Number(b)),STATUS_LABELS={uploaded:'Subido',transcribing:'Transcribiendo…',transcribed:'Transcrito',evaluating:'Evaluando…',done:'Completado',error:'Error'},ACTIVE=new Set(['uploaded','transcribing','transcribed','evaluating','queued','pending']);
-let environment, API, extraction = null;
-let state={active:null,operations:[]},tab='active',view='list',detailId=null,detailStatus=null,detailTimer=null,historyItems=null,historyLoading=false;const $=id=>document.getElementById(id);
+const $ = id => document.getElementById(id);
+const madridDate = new Intl.DateTimeFormat('es-ES', {timeZone:'Europe/Madrid', day:'2-digit', month:'2-digit', hour:'2-digit', minute:'2-digit'});
+const callJobs = new Map(), pendingOperations = new Set(), pendingRecordings = new Set();
+let environment, API, state = {active:null, operations:[]}, stateRequest = 0, selection = 0;
+let tab = 'active', view = 'list', historyItems = null, historyLoading = false, listMarkup;
+let detailId = null, detailData = null, detailQueue = null, detailRequest = null, detailTimer = null, detailStateMarkup, estimateTimer = null;
 
 async function panelMessage(type, fields = {}) {
   const result = await chrome.runtime.sendMessage({type, environment, ...fields});
   if (result?.error) throw new Error(result.error);
   return result;
 }
-function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}function formatDate(v){if(!v)return'';const d=new Date(String(v).replace(' ','T')+(/[zZ]|[+-]\d\d:?\d\d$/.test(String(v))?'':'Z'));if(Number.isNaN(d.getTime()))return String(v);return new Intl.DateTimeFormat('es-ES',{timeZone:'Europe/Madrid',day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}).format(d);}function statusBadge(s){const l=STATUS_LABELS[s]||s||'Desconocido',c=s==='done'?'badge-done':s==='error'?'badge-error':s==='uploaded'?'badge-uploaded':'badge-processing';return`<span class="badge ${c}">${ACTIVE.has(s)?'<span class="spinner"></span>':''}${esc(l)}</span>`;}
-function timestamped(text){const source=String(text??''),p=/\[(\d{2}):([0-5]\d)\]/g;let html='',last=0,m;while((m=p.exec(source))!==null){html+=esc(source.slice(last,m.index));const sec=Number(m[1])*60+Number(m[2]);html+=`<button type="button" class="timestamp" data-seek="${sec}">[${m[1]}:${m[2]}]</button>`;last=p.lastIndex;}return html+esc(source.slice(last));}async function api(path,options={}){const r=await fetch(API+path,{cache:'no-store',...options}),t=await r.text();let d={};try{d=JSON.parse(t);}catch{}if(!r.ok)throw new Error(d.detail||`HTTP ${r.status}`);return d;}
-function opLabel(op){if(op.state==='prepared')return'En espera de subida';if(op.state==='uploading')return'Subiendo';if(op.queueState==='queued')return`En espera${op.position?` · posición ${op.position}${op.total?` de ${op.total}`:''}`:''}`;if(op.status)return STATUS_LABELS[op.status]||op.status;return op.state||'Preparada';}function opBadge(op){const s=op.status||op.state;const c=op.state==='error'||op.status==='error'?'badge-error':op.status==='done'?'badge-done':op.queueState==='queued'||op.state==='prepared'?'badge-uploaded':'badge-processing';return`<span class="badge ${c}">${['uploaded','transcribing','transcribed','evaluating','queued','pending','prepared','uploading'].includes(s)?'<span class="spinner"></span>':''}${esc(opLabel(op))}</span>`;}
+function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function formatDate(value) {
+  if (value == null || value === '') return '';
+  const date = new Date(typeof value === 'number' ? value : String(value).replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(value)) ? '' : 'Z'));
+  return Number.isNaN(date.getTime()) ? String(value) : madridDate.format(date);
+}
+function statusBadge(status) {
+  const labels = {prepared:'En espera de subida', uploading:'Subiendo', queued:'En cola', pending:'Pendiente', withdrawn:'Retirada'};
+  const color = {done:'done', error:'error', withdrawn:'withdrawn', uploaded:'uploaded', prepared:'uploaded'}[status] || 'processing';
+  const spinner = ACTIVE.has(status) || status === 'prepared' || status === 'uploading';
+  return `<span class="badge badge-${color}">${spinner ? '<span class="spinner"></span>' : ''}${esc(STATUS_LABELS[status] || labels[status] || status || 'Desconocido')}</span>`;
+}
+function timestamped(text){const source=String(text??''),p=/\[(\d{2}):([0-5]\d)\]/g;let html='',last=0,m;while((m=p.exec(source))!==null){html+=esc(source.slice(last,m.index));const sec=Number(m[1])*60+Number(m[2]);html+=`<button type="button" class="timestamp" data-seek="${sec}">[${m[1]}:${m[2]}]</button>`;last=p.lastIndex;}return html+esc(source.slice(last));}
+async function api(path, options = {}) {
+  const response = await fetch(API + path, {cache:'no-store', ...options});
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw Object.assign(new Error(data.detail || `HTTP ${response.status}`), {status:response.status});
+  return data;
+}
+
+function queueMeta(op) {
+  if (!op) return '';
+  const queueLabel = {queued:'En espera', running:'En ejecución'}[op.queueState] || op.queueState;
+  return `${queueLabel ? `<span>Cola: ${esc(queueLabel)}</span>` : ''}${op.position != null ? `<span>Posición ${esc(op.position)}${op.total != null ? ` de ${esc(op.total)}` : ''}</span>` : ''}${op.lastSyncAt != null ? `<span>Últ. sincronización: ${esc(formatDate(op.lastSyncAt))}</span>` : ''}`;
+}
+function estimateLine(op) {
+  if (!op || !ENVIRONMENTS[environment].queue || op.state === 'withdrawn' || !ACTIVE.has(op.status)) return '';
+  return `<p class="estimate small muted" data-estimate="${esc(op.estimateUnavailable ? 'unavailable' : op.estimatedReadyAt)}"></p>`;
+}
+function stopEstimates() {
+  clearInterval(estimateTimer);
+  estimateTimer = null;
+}
+function updateEstimates() {
+  if (document.hidden) {
+    stopEstimates();
+    return;
+  }
+  const visible = view === 'detail' ? $('detail-state') : $('eval-list'), now = Date.now();
+  let counting = false;
+  for (const line of visible.querySelectorAll('[data-estimate]')) {
+    const value = line.dataset.estimate;
+    let text = 'Sin estimación';
+    if (value === 'unavailable') text = 'Espera estimada no disponible';
+    else if (value && Number.isFinite(Number(value))) {
+      const remaining = Math.ceil((Number(value) - now) / 1000);
+      if (remaining <= 0) text = 'Estimación superada';
+      else {
+        const hours = Math.floor(remaining / 3600);
+        const minutes = String(Math.floor(remaining / 60) % 60).padStart(2, '0');
+        const seconds = String(remaining % 60).padStart(2, '0');
+        text = `Espera estimada: ${hours ? `${hours}:` : ''}${minutes}:${seconds}`;
+        counting = true;
+      }
+    }
+    if (line.textContent !== text) line.textContent = text;
+  }
+  if (counting && estimateTimer === null) estimateTimer = setInterval(updateEstimates, 1000);
+  else if (!counting) stopEstimates();
+}
+
+function operationButton(op, action, label) {
+  const key = esc(op.uploadKey);
+  return `<button type="button" class="secondary" data-operation="${action}" data-upload-key="${key}"${pendingOperations.has(`${action}:${op.uploadKey}`) ? ' disabled' : ''}>${label}</button>`;
+}
+
 function opCard(op) {
   const title = op.userFilename || op.originalFilename || `Llamada ${op.evaluationId || ''}`;
-  const content = `<p class="eval-title" title="${esc(title)}">${esc(title)}</p><div class="eval-meta">${opBadge(op)}${op.score!=null?`<strong>${esc(op.score)}/100</strong>`:''}${op.evaluationId?`<span>#${esc(op.evaluationId)}</span>`:''}<span>${esc(formatDate(op.createdAt))}</span>${op.deepseekAttempt?`<span>Intento ${esc(op.deepseekAttempt)} de ${esc(op.deepseekMaxAttempts||3)}</span>`:''}</div>${op.errorMessage?`<p class="error-text">${esc(op.errorMessage)}</p>`:''}`;
-  if (op.evaluationId) return `<button type="button" class="eval-card" data-eval-id="${esc(op.evaluationId)}">${content}</button>`;
-  return `<div class="eval-card">${content}${op.canRetry ? `<button type="button" class="secondary retry-op" data-retry-key="${esc(op.uploadKey)}">Reintentar subida</button>` : ''}</div>`;
+  const status = ['withdrawn', 'error', 'prepared', 'uploading'].includes(op.state) ? op.state : op.status || op.state;
+  const heading = `<span class="eval-title" title="${esc(title)}">${esc(title)}</span>`;
+  const actions = (op.canRetry ? operationButton(op, 'retry', 'Reintentar subida') : '') + (op.canDownload ? operationButton(op, 'download', 'Descargar MP4') : '');
+  return `<article class="eval-card">
+    ${op.evaluationId ? `<button type="button" class="eval-open" data-eval-id="${esc(op.evaluationId)}">${heading}</button>` : heading}
+    <div class="eval-meta">${statusBadge(status)}${op.score != null ? `<strong>${esc(op.score)}/100</strong>` : ''}${op.evaluationId ? `<span>#${esc(op.evaluationId)}</span>` : ''}<span>${esc(formatDate(op.createdAt))}</span>${queueMeta(op)}${op.deepseekAttempt ? `<span>Intento ${esc(op.deepseekAttempt)} de ${esc(op.deepseekMaxAttempts || 3)}</span>` : ''}</div>
+    ${op.uploadKey ? estimateLine(op) : ''}${op.errorMessage ? `<p class="error-text">${esc(op.errorMessage)}</p>` : ''}
+    ${actions ? `<div class="eval-card-actions">${actions}</div>` : ''}
+  </article>`;
 }
 
 function renderList() {
-  const list = $('eval-list');
+  let markup;
   if (tab === 'active') {
     const ops = state.operations.filter(op => ['prepared','uploading'].includes(op.state) || (op.state === 'uploaded' && (ACTIVE.has(op.status) || op.status === 'done')));
-    list.innerHTML = ops.length ? ops.map(opCard).join('') : '<div class="empty">No hay llamadas en curso ni en espera.</div>';
+    markup = ops.length ? ops.map(opCard).join('') : '<div class="empty">No hay llamadas en curso ni en espera.</div>';
   } else if (tab === 'mine') {
-    list.innerHTML = state.operations.length ? state.operations.map(opCard).join('') : '<div class="empty">Todavía no has enviado llamadas desde esta extensión.</div>';
+    markup = state.operations.length ? state.operations.map(opCard).join('') : '<div class="empty">Todavía no has enviado llamadas desde esta extensión.</div>';
   } else if (historyLoading || !historyItems) {
-    list.textContent = historyLoading ? 'Cargando histórico…' : 'No se pudo cargar el histórico. Vuelve a abrir la pestaña para reintentar.';
+    markup = `<div class="empty">${historyLoading ? 'Cargando histórico…' : 'No se pudo cargar el histórico. Vuelve a abrir la pestaña para reintentar.'}</div>`;
   } else {
-    list.innerHTML = historyItems.length ? historyItems.map(item => opCard({
+    markup = historyItems.length ? historyItems.map(item => opCard({
       evaluationId:item.id, userFilename:item.user_filename, originalFilename:item.original_filename,
       status:item.status, score:item.score, createdAt:item.created_at,
     })).join('') : '<div class="empty">No hay evaluaciones recientes.</div>';
   }
+  if (markup !== listMarkup) {
+    $('eval-list').innerHTML = markup;
+    listMarkup = markup;
+  }
+  updateEstimates();
+}
+
+function showStatus(id, text = '', error = false) {
+  const node = $(id);
+  node.textContent = text;
+  node.classList.toggle('error', error);
+}
+
+async function startDownload(type, fields) {
+  const result = await panelMessage(type, fields);
+  if (!result?.ok) throw new Error('Chrome no aceptó la descarga.');
 }
 
 $('eval-list').addEventListener('click', async event => {
-  const retry = event.target.closest('.retry-op');
-  if (!retry) {
+  const action = event.target.closest('[data-operation]');
+  if (!action) {
     const card = event.target.closest('[data-eval-id]');
     if (card) openDetail(card.dataset.evalId);
     return;
   }
-  retry.disabled = true;
-  try { await panelMessage('RETRY_OPERATION', {uploadKey:retry.dataset.retryKey}); }
-  catch (error) { alert(error.message); }
-  finally { retry.disabled = false; refreshState(); }
+  const {operation, uploadKey} = action.dataset, key = `${operation}:${uploadKey}`, actionTab = tab;
+  if (pendingOperations.has(key)) return;
+  pendingOperations.add(key);
+  action.disabled = true;
+  showStatus('operation-status');
+  const feedback = (text, error) => {
+    if (view === 'list' && tab === actionTab) showStatus('operation-status', text, error);
+  };
+  try {
+    if (operation === 'retry') await panelMessage('RETRY_OPERATION', {uploadKey});
+    else {
+      await startDownload('DOWNLOAD_OPERATION', {uploadKey});
+      feedback('Descarga iniciada en Chrome.');
+    }
+  } catch (error) { feedback(error.message, true); }
+  finally {
+    pendingOperations.delete(key);
+    action.disabled = false;
+    if (view === 'list') renderList();
+    if (operation === 'retry') refreshState();
+  }
 });
 
+function sameCall(a, b) {
+  return a?.tabId === b?.tabId && a?.streamId === b?.streamId;
+}
+
 async function refreshState() {
+  const request = ++stateRequest;
   try {
     const fresh = await panelMessage('GET_STATE');
-    const before = state.active, after = fresh.active;
-    if (before?.tabId !== after?.tabId || before?.streamId !== after?.streamId) $('previous-call').checked = false;
+    if (request !== stateRequest) return;
+    if (!sameCall(state.active, fresh.active)) {
+      selection++;
+      $('previous-call').checked = false;
+      clearCallProgress();
+      showStatus('upload-status');
+      showStatus('download-status');
+    }
     state = fresh;
     renderActive();
     if (view === 'list') renderList();
-    else if (detailId) {
-      const op = state.operations.find(item => String(item.evaluationId) === String(detailId));
-      if (op && (op.status === 'done' || op.status === 'error') && detailStatus !== op.status) loadDetail(detailId, true);
-    }
+    else refreshDetailState();
   } catch {}
 }
 
 function renderActive() {
-  const active = state.active, text = $('active-text');
-  $('extract-btn').disabled = !active || Boolean(extraction);
-  $('previous-call').disabled = !active || Boolean(extraction);
+  const active = state.active, text = $('active-text'), job = callJobs.get(active?.tabId);
+  $('extract-btn').disabled = !active || Boolean(job);
+  $('download-btn').disabled = !active || Boolean(job);
+  $('previous-call').disabled = !active || Boolean(job);
   if (!active) {
     text.textContent = 'Abre una llamada en Verint y espera a que cargue el reproductor.';
     return;
@@ -89,48 +204,310 @@ async function loadHistory() {
 function parseEvaluation(d){let v=d.evaluation??d.evaluation_json??null;if(typeof v==='string'){try{v=JSON.parse(v);}catch{v=null;}}return v&&typeof v==='object'?v:null;}function parseSegments(d){let v=d.transcript_segments??null;if(typeof v==='string'){try{v=JSON.parse(v);}catch{v=null;}}return Array.isArray(v)?v:[];}function audioUrl(d){if(d.audio_url){try{return new URL(d.audio_url,API).href;}catch{}}if(d.stored_name)return API+'/api/recordings/'+encodeURIComponent(d.stored_name);return'';}
 function renderFields(ev){const f=ev.campos||{};return FIELD_ORDER.filter(k=>Object.prototype.hasOwnProperty.call(f,k)).map(k=>{const x=f[k],a=x&&typeof x==='object'?(x.respuesta??'—'):(x??'—'),j=x&&typeof x==='object'?(x.justificacion||''):'',ok=a==='Sí'||a==='Cierre imperativo'||a==='Cierre suave',ko=a==='No'||a==='No lanza cierre',c=ok?'ok':ko?'ko':'neutral';return`<details class="field"><summary><span class="field-name">${esc(FIELD_LABELS[k]||k)}</span><span class="field-value ${c}">${esc(a)}</span></summary><div class="justification">${j?timestamped(j):'Sin explicación disponible.'}</div></details>`;}).join('');}
 function renderSegments(segs){if(!segs.length)return'';return`<details class="section"><summary><strong>Transcripción</strong></summary><div style="margin-top:8px">${segs.map(s=>{const st=Number(s.start)||0,op=s.speaker==='SPEAKER_OPERADOR',sp=op?'Operador':s.speaker==='SPEAKER_CLIENTE'?'Cliente':'Sin identificar',tm=`${String(Math.floor(st/60)).padStart(2,'0')}:${String(Math.floor(st%60)).padStart(2,'0')}`;return`<button type="button" class="segment" data-seek="${st}"><span class="segment-meta"><span class="${op?'speaker-op':'speaker-cl'}">${sp}</span> · ${s.timestamp_estimated?'≈ ':''}${tm}</span>${esc(s.text||'')}</button>`;}).join('')}</div></details>`;}
-function renderDetail(d){const ev=parseEvaluation(d),score=d.score??ev?.score,processing=ACTIVE.has(d.status),url=audioUrl(d),segs=parseSegments(d),exec=d.execution||d.configured_execution||null;let h=`<h2 class="detail-title">${esc(d.user_filename||d.original_filename||'Evaluación '+d.id)}</h2><div class="eval-meta"><span id="detail-status-badge">${statusBadge(d.status)}</span><span>#${esc(d.id)}</span><span>${esc(formatDate(d.created_at))}</span></div>`;if(processing)h+=`<p id="detail-progress" class="muted small" style="margin-top:14px">La evaluación está en curso. El panel se actualizará automáticamente.</p>`;if(d.status==='error')h+=`<p class="status-line error">${esc(d.error_message||'La evaluación terminó con error.')}</p>`;if(score!=null)h+=`<div class="score">${esc(score)}<span>/100</span></div>`;if(exec)h+=`<p class="meta-box">Modelo: ${esc(exec.model||'—')} · Proveedor: ${esc(exec.provider||'—')}${exec.total_seconds!=null?` · Tiempo total: ${esc(exec.total_seconds)} s`:''}</p>`;if(url)h+=`<audio id="detail-audio" controls preload="metadata" src="${esc(url)}"></audio>`;if(ev?.campos)h+=`<section class="section"><h3>Evaluación</h3><div>${renderFields(ev)}</div></section>`;if(ev?.comentario)h+=`<section class="section"><h3>Comentario</h3><div class="comment">${timestamped(ev.comentario)}</div></section>`;if(segs.length)h+=renderSegments(segs);else if(d.transcript_labeled)h+=`<details class="section"><summary><strong>Transcripción</strong></summary><div class="justification" style="margin-top:8px">${esc(d.transcript_labeled)}</div></details>`;h+=`<div class="actions"><a class="secondary" href="${API}/#eval/${encodeURIComponent(d.id)}" target="_blank" rel="noopener">Abrir en Verosec</a><a class="secondary" href="${API}/api/evaluations/${encodeURIComponent(d.id)}/markdown.zip" target="_blank" rel="noopener">Descargar ZIP</a><button type="button" class="secondary" id="rename-btn">Renombrar</button><button type="button" class="secondary" id="protect-btn">${d.protected?'Quitar protección':'Proteger'}</button><button type="button" class="secondary" id="retry-evaluate-btn">Reevaluar</button><button type="button" class="secondary" id="retry-transcribe-btn">Retranscribir</button><button type="button" class="secondary" id="detail-refresh">Actualizar</button></div>`;$('detail-content').innerHTML=h;const audio=$('detail-audio');$('detail-content').querySelectorAll('[data-seek]').forEach(b=>b.addEventListener('click',()=>{const s=Number(b.dataset.seek)||0;if(audio){audio.currentTime=s;audio.play().catch(()=>{});}}));$('detail-refresh').addEventListener('click',()=>loadDetail(detailId,true));$('rename-btn').addEventListener('click',async()=>{const name=prompt('Nuevo nombre',d.user_filename||'');if(!name)return;try{await api(`/api/evaluations/${encodeURIComponent(d.id)}/rename`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({user_filename:name.trim().slice(0,50)})});loadDetail(detailId,true);refreshState();}catch(e){alert(e.message);}});$('protect-btn').addEventListener('click',async()=>{try{await api(`/api/evaluations/${encodeURIComponent(d.id)}/protect`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({protected:!d.protected})});loadDetail(detailId,true);}catch(e){alert(e.message);}});$('retry-evaluate-btn').addEventListener('click',()=>retryEval(d.id,'evaluate'));$('retry-transcribe-btn').addEventListener('click',()=>retryEval(d.id,'transcribe'));}
-async function retryEval(id,action){try{await panelMessage('RETRY_EVALUATION',{id,action});loadDetail(id,true);}catch(error){alert(error.message);}}
-async function loadDetail(id,force=false){clearTimeout(detailTimer);if(view!=='detail'||String(id)!==String(detailId))return;try{const d=await api(`/api/evaluations/${encodeURIComponent(id)}`);if(view!=='detail'||String(id)!==String(detailId))return;const active=ACTIVE.has(d.status);if(!force&&active&&detailStatus===d.status&&document.getElementById('detail-audio')){const badge=$('detail-status-badge');if(badge)badge.innerHTML=statusBadge(d.status);const p=$('detail-progress');if(p)p.textContent=d.deepseek_retry_state==='attributing'?'Separando turnos…':'La evaluación está en curso. El panel se actualizará automáticamente.';detailTimer=setTimeout(()=>loadDetail(id),2000);return;}detailStatus=d.status;renderDetail(d);if(active)detailTimer=setTimeout(()=>loadDetail(id),2000);}catch(e){$('detail-content').innerHTML=`<div class="empty">No se pudo cargar la evaluación: ${esc(e.message)}</div>`;}}
-function openDetail(id){view='detail';detailId=id;detailStatus=null;clearTimeout(detailTimer);$('list-view').hidden=true;$('detail-view').hidden=false;$('detail-content').innerHTML='<div class="empty">Cargando evaluación…</div>';loadDetail(id,true);}function backToList(){view='list';detailId=null;clearTimeout(detailTimer);$('detail-view').hidden=true;$('list-view').hidden=false;renderList();}
+function detailOperation() {
+  return state.operations.find(op => String(op.evaluationId) === detailId);
+}
+
+function renderDetailState(op = detailOperation() ?? detailQueue) {
+  const d = detailData;
+  if (!d) return;
+  const active = ACTIVE.has(d.status);
+  const markup = `<div class="eval-meta">${statusBadge(d.status)}<span>#${esc(d.id)}</span><span>${esc(formatDate(d.created_at))}</span>${queueMeta(op)}</div>
+    ${active ? `<p class="muted small">${d.deepseek_retry_state === 'attributing' ? 'Separando turnos…' : 'La evaluación está en curso. El panel se actualizará automáticamente.'}</p>` : ''}
+    ${active ? estimateLine(op) : ''}
+    ${d.status === 'error' ? `<p class="status-line error">${esc(d.error_message || 'La evaluación terminó con error.')}</p>` : ''}`;
+  if (markup !== detailStateMarkup) {
+    $('detail-state').innerHTML = markup;
+    detailStateMarkup = markup;
+  }
+  updateEstimates();
+}
+
+function syncDetailAudio(url) {
+  const slot = $('detail-audio-slot'), audio = slot.firstElementChild;
+  if (!url) {
+    if (audio) {
+      audio.pause();
+      audio.remove();
+    }
+  } else if (!audio) {
+    const player = document.createElement('audio');
+    player.id = 'detail-audio';
+    player.controls = true;
+    player.preload = 'metadata';
+    player.src = url;
+    slot.append(player);
+  } else if (audio.src !== url) {
+    audio.src = url;
+  }
+}
+
+function renderDetail(d) {
+  const ev = parseEvaluation(d), score = d.score ?? ev?.score, segs = parseSegments(d);
+  const exec = d.execution || d.configured_execution, encodedId = encodeURIComponent(d.id);
+  $('detail-title').textContent = d.user_filename || d.original_filename || `Evaluación ${d.id}`;
+  $('detail-title').hidden = false;
+  let markup = score != null ? `<div class="score">${esc(score)}<span>/100</span></div>` : '';
+  if (exec) markup += `<p class="meta-box">Modelo: ${esc(exec.model || '—')} · Proveedor: ${esc(exec.provider || '—')}${exec.total_seconds != null ? ` · Tiempo total: ${esc(exec.total_seconds)} s` : ''}</p>`;
+  if (ev?.campos) markup += `<section class="section"><h3>Evaluación</h3><div>${renderFields(ev)}</div></section>`;
+  if (ev?.comentario) markup += `<section class="section"><h3>Comentario</h3><div class="comment">${timestamped(ev.comentario)}</div></section>`;
+  if (segs.length) markup += renderSegments(segs);
+  else if (d.transcript_labeled) markup += `<details class="section"><summary><strong>Transcripción</strong></summary><div class="justification" style="margin-top:8px">${esc(d.transcript_labeled)}</div></details>`;
+  markup += `<div class="actions">
+    <a class="secondary" href="${API}/#eval/${encodedId}" target="_blank" rel="noopener">Abrir en Verosec</a>
+    ${ENVIRONMENTS[environment].queue ? `<a class="secondary" href="${API}/api/evaluations/${encodedId}/markdown.zip" target="_blank" rel="noopener">Descargar ZIP</a>` : ''}
+    <button type="button" class="secondary" id="detail-download">Descargar MP4</button>
+    <button type="button" class="secondary" id="rename-btn">Renombrar</button>
+    <button type="button" class="secondary" id="protect-btn">${d.protected ? 'Quitar protección' : 'Proteger'}</button>
+    <button type="button" class="secondary" id="retry-evaluate-btn">Reevaluar</button>
+    <button type="button" class="secondary" id="retry-transcribe-btn">Retranscribir</button>
+    <button type="button" class="secondary" id="detail-refresh">Actualizar</button>
+  </div>`;
+  $('detail-result').innerHTML = markup;
+}
+
+function renderWithdrawnDetail(op) {
+  cancelDetailLoad();
+  if (detailData?.status === 'withdrawn') {
+    renderDetailState(op);
+    return;
+  }
+  detailData = {
+    id:detailId, status:'withdrawn', created_at:op?.createdAt ?? detailData?.created_at,
+    user_filename:op?.userFilename ?? detailData?.user_filename,
+    original_filename:op?.originalFilename ?? detailData?.original_filename,
+  };
+  detailQueue = null;
+  $('detail-title').textContent = detailData.user_filename || detailData.original_filename || `Evaluación ${detailId}`;
+  $('detail-title').hidden = false;
+  renderDetailState(op);
+  syncDetailAudio('');
+  $('detail-result').replaceChildren();
+  showStatus('detail-feedback');
+  showStatus('detail-load-status', 'La evaluación ya no está disponible en Verosec.');
+}
+
+function refreshDetailState() {
+  const op = detailOperation();
+  if (op?.state === 'withdrawn') {
+    renderWithdrawnDetail(op);
+    return;
+  }
+  renderDetailState(op);
+  if (op && ['done', 'error'].includes(op.status) && detailData?.status !== op.status && detailData?.status !== 'withdrawn' && !document.hidden) loadDetail(detailId);
+}
+
+function cancelDetailLoad() {
+  clearTimeout(detailTimer);
+  detailTimer = null;
+  detailRequest?.abort();
+  detailRequest = null;
+}
+
+function queueSnapshot(status, item, total) {
+  const queueState = item?.queue_state;
+  const deadline = ['queued', 'running'].includes(queueState) ? Date.parse(item.estimate?.ready_at) : NaN;
+  return {status, queueState, position:item?.position, total:item ? total : null, lastSyncAt:Date.now(), estimatedReadyAt:Number.isFinite(deadline) ? deadline : null};
+}
+
+async function loadHistoricalQueue(d, controller) {
+  if (!ACTIVE.has(d.status) || !ENVIRONMENTS[environment].queue || detailOperation()) {
+    detailQueue = null;
+    return;
+  }
+  if (d.estimate?.ready_at) {
+    detailQueue = queueSnapshot(d.status, d, d.total);
+    return;
+  }
+  try {
+    const data = await api(`/api/evaluations/queue?ids=${encodeURIComponent(d.id)}`, {signal:controller.signal});
+    if (detailRequest !== controller) return;
+    if (!Array.isArray(data.items)) throw new Error('Respuesta de cola no válida.');
+    const item = data.items.find(entry => String(entry.id) === detailId);
+    detailQueue = queueSnapshot(d.status, item, data.total);
+  } catch {
+    if (detailRequest === controller) detailQueue = {...detailQueue, status:d.status, estimatedReadyAt:null, estimateUnavailable:true};
+  }
+}
+
+async function loadDetail(id, force = false) {
+  if (view !== 'detail' || detailId !== id || (detailRequest && !force)) return;
+  cancelDetailLoad();
+  const controller = new AbortController();
+  detailRequest = controller;
+  try {
+    const d = await api(`/api/evaluations/${encodeURIComponent(id)}`, {signal:controller.signal});
+    if (detailRequest !== controller) return;
+    if (force || !detailData || !ACTIVE.has(d.status) || !ACTIVE.has(detailData.status)) renderDetail(d);
+    detailData = d;
+    syncDetailAudio(audioUrl(d));
+    const download = $('detail-download');
+    download.hidden = !d.stored_name;
+    download.disabled = pendingRecordings.has(id);
+    showStatus('detail-load-status');
+    renderDetailState();
+    await loadHistoricalQueue(d, controller);
+    if (detailRequest === controller) renderDetailState();
+  } catch (error) {
+    if (detailRequest !== controller) return;
+    if (error.status === 404) renderWithdrawnDetail(detailOperation());
+    else showStatus('detail-load-status', `No se pudo cargar la evaluación: ${error.message}`, true);
+  } finally {
+    if (detailRequest === controller) {
+      detailRequest = null;
+      if (!document.hidden && ACTIVE.has(detailData?.status)) detailTimer = setTimeout(() => loadDetail(id), 2000);
+    }
+  }
+}
+
+$('detail-content').addEventListener('click', async event => {
+  const seek = event.target.closest('[data-seek]');
+  if (seek) {
+    const audio = $('detail-audio');
+    if (audio) {
+      audio.currentTime = Number(seek.dataset.seek);
+      audio.play().catch(() => {});
+    }
+    return;
+  }
+  const d = detailData, id = detailId;
+  const button = event.target.closest('button');
+  if (!button || !d) return;
+  const path = `/api/evaluations/${encodeURIComponent(id)}`;
+  showStatus('detail-feedback');
+  try {
+    switch (button.id) {
+      case 'detail-refresh':
+        loadDetail(id, true);
+        return;
+      case 'detail-download':
+        if (pendingRecordings.has(id)) return;
+        pendingRecordings.add(id);
+        button.disabled = true;
+        try {
+          await startDownload('DOWNLOAD_RECORDING', {id});
+          if (detailId === id && $('detail-download')) showStatus('detail-feedback', 'Descarga iniciada en Chrome.');
+        } finally {
+          pendingRecordings.delete(id);
+          if (detailId === id && $('detail-download')) $('detail-download').disabled = false;
+        }
+        return;
+      case 'rename-btn': {
+        const name = prompt('Nuevo nombre', d.user_filename || '')?.trim().slice(0, 50);
+        if (!name) return;
+        await api(`${path}/rename`, {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify({user_filename:name})});
+        refreshState();
+        break;
+      }
+      case 'protect-btn':
+        await api(`${path}/protect`, {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify({protected:!d.protected})});
+        break;
+      case 'retry-evaluate-btn':
+      case 'retry-transcribe-btn':
+        await panelMessage('RETRY_EVALUATION', {id, action:button.id === 'retry-evaluate-btn' ? 'evaluate' : 'transcribe'});
+        break;
+      default:
+        return;
+    }
+    loadDetail(id, true);
+  } catch (error) {
+    if (detailId === id && detailData?.status !== 'withdrawn') showStatus('detail-feedback', error.message, true);
+  }
+});
+
+function openDetail(id) {
+  view = 'detail';
+  detailId = id;
+  detailData = null;
+  detailQueue = null;
+  detailStateMarkup = undefined;
+  $('list-view').hidden = true;
+  $('detail-view').hidden = false;
+  $('detail-title').hidden = true;
+  $('detail-state').replaceChildren();
+  $('detail-result').replaceChildren();
+  showStatus('detail-feedback');
+  showStatus('detail-load-status', 'Cargando evaluación…');
+  updateEstimates();
+  const op = detailOperation();
+  if (op?.state === 'withdrawn') renderWithdrawnDetail(op);
+  else loadDetail(id, true);
+}
+
+function backToList() {
+  view = 'list';
+  detailId = null;
+  detailData = null;
+  detailQueue = null;
+  cancelDetailLoad();
+  syncDetailAudio('');
+  $('detail-view').hidden = true;
+  $('list-view').hidden = false;
+  showStatus('operation-status');
+  renderList();
+}
 document.querySelectorAll('.tab').forEach(button => button.addEventListener('click', () => {
   tab = button.dataset.tab;
   document.querySelectorAll('.tab').forEach(entry => entry.classList.toggle('active', entry === button));
+  backToList();
   if (tab === 'history' && !historyItems) loadHistory();
-  else renderList();
 }));
 $('back-btn').addEventListener('click', backToList);
-$('extract-btn').addEventListener('click', async () => {
-  const active = state.active;
-  if (!active || extraction) return;
-  const previousCall = $('previous-call').checked;
-  extraction = active;
-  renderActive();
-  const status = $('upload-status'), progress = $('progress-wrap');
-  status.className = 'status-line';
-  status.textContent = 'Iniciando extracción…';
-  progress.hidden = false;
+
+function clearCallProgress() {
+  $('progress-wrap').hidden = true;
   $('progress-bar').style.width = '0%';
+}
+function isSelectedJob(job) {
+  return job.selection === selection && job.environment === environment && sameCall(job, state.active);
+}
+
+async function runCallAction(download) {
+  const active = state.active;
+  if (!active || callJobs.has(active.tabId)) return;
+  const {tabId, streamId} = active, fields = {tabId, streamId};
+  const previousCall = !download && $('previous-call').checked;
+  const statusId = download ? 'download-status' : 'upload-status';
+  const job = {tabId, streamId, environment, selection, statusId};
+  callJobs.set(tabId, job);
+  renderActive();
+  $('progress-wrap').hidden = false;
+  showStatus(statusId, download ? 'Preparando descarga…' : 'Iniciando extracción…');
   try {
-    await panelMessage('EXTRACT_ACTIVE', {tabId:active.tabId, streamId:active.streamId, previousCall});
+    if (download) await startDownload('DOWNLOAD_ACTIVE', fields);
+    else await panelMessage('EXTRACT_ACTIVE', {...fields, previousCall});
+    if (isSelectedJob(job) && (download || !job.completed)) showStatus(statusId, download ? 'Descarga iniciada en Chrome.' : 'Llamada preparada y añadida a la cola de subida.');
   } catch (error) {
-    status.className = 'status-line error';
-    status.textContent = error.message;
+    if (isSelectedJob(job)) showStatus(statusId, error.message, true);
   } finally {
-    extraction = null;
-    progress.hidden = true;
+    callJobs.delete(tabId);
+    if (isSelectedJob(job)) clearCallProgress();
     renderActive();
     refreshState();
   }
-});
+}
+
+$('extract-btn').addEventListener('click', () => runCallAction(false));
+$('download-btn').addEventListener('click', () => runCallAction(true));
 
 chrome.runtime.onMessage.addListener(message => {
   if (!message || !environment) return;
   if (message.type === 'ACTIVE_UPDATED' || message.type === 'STATE_UPDATED') refreshState();
-  else if (message.type === 'UPLOAD_PROGRESS' && extraction?.tabId === message.tabId) {
-    $('upload-status').textContent = message.message;
+  else if (message.type === 'UPLOAD_PROGRESS') {
+    const job = callJobs.get(message.tabId);
+    if (!job || !isSelectedJob(job) || !sameCall(job, message) || message.environment !== job.environment) return;
+    job.completed = message.stage === 'done';
+    showStatus(job.statusId, message.message);
     $('progress-bar').style.width = `${message.percent || 0}%`;
   }
+});
+
+document.addEventListener('visibilitychange', () => {
+  updateEstimates();
+  if (document.hidden) {
+    clearTimeout(detailTimer);
+    detailTimer = null;
+  } else if (view === 'detail' && ACTIVE.has(detailData?.status)) loadDetail(detailId);
 });
 
 async function checkHealth() {
@@ -138,7 +515,8 @@ async function checkHealth() {
   try {
     const data = await api('/api/health');
     $('health').style.background = '#00c853';
-    $('version').textContent = `v${data.version || '?'} · ${label}`;
+    const version = String(data.version || '?');
+    $('version').textContent = `${/^v/i.test(version) ? version : `v${version}`} · ${label}`;
   } catch {
     $('health').style.background = '#ff5a5a';
     $('version').textContent = `${label} · sin conexión`;
@@ -170,8 +548,12 @@ async function initPanel() {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && changes.environment) location.reload();
   });
-  panelMessage('PANEL_OPEN').catch(() => {});
-  window.addEventListener('pagehide', () => panelMessage('PANEL_CLOSED').catch(() => {}));
+  const port = chrome.runtime.connect({name:'verosec-panel'});
+  window.addEventListener('pagehide', () => {
+    port.disconnect();
+    cancelDetailLoad();
+    stopEstimates();
+  }, {once:true});
   checkHealth();
   setInterval(checkHealth, 30000);
   if (tab === 'history') loadHistory();

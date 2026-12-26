@@ -1,5 +1,5 @@
 (() => {
-  const allowedTypes = new Set(['verint-manifest', 'verint-auth', 'verint-metadata']);
+  const allowedTypes = new Set(['verint-selection', 'verint-manifest', 'verint-auth', 'verint-metadata']);
   let port = null;
   window.addEventListener('message', event => {
     if (event.source !== window || event.origin !== location.origin) return;

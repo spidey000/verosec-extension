@@ -1,0 +1,159 @@
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+const read = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
+const listener = {addListener() {}};
+function worker() {
+  const context = vm.createContext({crypto, Blob, FormData, AbortController, URL, URLSearchParams, console,
+    setTimeout() {}, clearTimeout() {}, importScripts() {}, chrome:{
+      sidePanel:{setPanelBehavior:async () => {}}, alarms:{create() {},onAlarm:listener},
+      runtime:{onMessage:listener,onConnect:listener,onInstalled:listener,onStartup:listener},
+      downloads:{onChanged:listener}, tabs:{onRemoved:listener,onUpdated:listener},
+    }});
+  vm.runInContext(`${read('environments.js')}\n${read('background.js').replace(/\nprocessUploads\(\);\nresumePolling\(\);\s*$/, '')}\n`, context);
+  return context;
+}
+const run = (context, code) => vm.runInContext(code, context);
+
+function extraction(context) {
+  run(context, `
+    let target='dev', activeTab=1, activeStream='call', saved=[], uploads=0, downloads=0, release, preparing;
+    const started = new Promise(resolve => { preparing = resolve; });
+    const audio = new Promise(resolve => { release = resolve; });
+    selectedEnvironment = async () => target;
+    chrome.tabs.query = async () => [{id:activeTab}];
+    getTabState = async () => ({plan:{streamId:activeStream}, metadata:{callDate:'20260320-010203',phone:'600001000'}});
+    getOps = async () => saved;
+    insertOperation = async op => { saved.push(op); return null; };
+    sendProgress = broadcast = () => {};
+    assembleAudio = async () => { preparing(); return audio; };
+    processUploads = async () => { uploads++; };
+    downloadLocal = async () => { downloads++; };
+    const selection = {tabId:1,streamId:'call',environment:'dev',previousCall:true};
+  `);
+}
+for (const [label, change] of [['pestaña','activeTab=2'],['llamada',"activeStream='other'"],['entorno',"target='production'"]]) {
+  test(`cambiar de ${label} durante la descarga no guarda ni envía`, async () => {
+    const context = worker(); extraction(context);
+    const operation = run(context, 'handleTab(selection)');
+    await run(context, 'started');
+    run(context, `${change}; release(new Blob(['synthetic']))`);
+    await assert.rejects(operation, /cambió/);
+    assert.equal(run(context, 'saved.length + uploads'), 0);
+  });
+}
+
+test('la descarga local no guarda una operación ni sube audio', async () => {
+  const context = worker(); extraction(context);
+  assert.equal(run(context, 'uploads'), 0);
+  const operation = run(context, 'handleTab(selection, true)');
+  await run(context, 'started');
+  run(context, "release(new Blob(['synthetic']))");
+  await operation;
+  assert.equal(run(context, 'saved.length + uploads'), 0);
+  assert.equal(run(context, 'downloads'), 1);
+});
+
+test('la cola Dev envía previous_call y recupera una respuesta perdida sin otro POST', async () => {
+  const context = worker();
+  const result = await run(context, `
+    let op={uploadKey:'k',environment:'dev',previousCall:true,userFilename:'synthetic',audioBlob:new Blob(['audio']),state:'prepared'};
+    let posts=0, checks=0, body, key;
+    updateOp = async (_, patch) => Object.assign(op,patch);
+    broadcast = resumePolling = () => {};
+    fetchJson = async (_, path, options) => {
+      key=options.headers['Idempotency-Key'];
+      if (path === '/api/upload') { posts++; body=options.body; throw new Error('red'); }
+      checks++; return {ok:true,data:{id:42}};
+    };
+    (async () => {
+      await uploadOperation({...op}); await uploadOperation({...op});
+      return [posts, checks, key, op.evaluationId, body.get('previous_call'), body.get('file').name, body.has('recording')];
+    })();
+  `);
+  assert.deepEqual(Array.from(result), [1,1,'k',42,'true','synthetic.mp4',false]);
+});
+
+test('cola Dev 100+1, 503 recuperable y Producción por detalle', async () => {
+  const context = worker();
+  const result = await run(context, `
+    const ops = Array.from({length:102},(_, i) => ({uploadKey:String(i+1),evaluationId:i+1,status:'evaluating',environment:i===101?'production':'dev'}));
+    let failed=true, batches=[], production=0, updates=0;
+    getOps=async () => ops;
+    updateOp=async (key,patch) => Object.assign(ops[Number(key)-1],patch);
+    broadcast=() => updates++;
+    fetchJson=async (env,path) => {
+      if (env==='production') { production++; return {ok:true,data:{status:'evaluating'}}; }
+      const ids=new URLSearchParams(path.split('?')[1]).getAll('ids'); batches.push(ids.length);
+      if (failed) return {ok:false,status:503};
+      return {ok:true,data:{total:101,items:ids.map(id => ({id,status:'evaluating',queue_state:'running',estimate:{ready_at:'2030-01-02T03:04:05Z'}}))}};
+    };
+    (async () => {
+      await pollLoop();
+      const unavailable=ops[0].estimateUnavailable, id=ops[0].evaluationId;
+      failed=false; await pollLoop();
+      return [batches.join(','), production, unavailable, id, ops[0].estimateUnavailable, ops[0].estimatedReadyAt];
+    })();
+  `);
+  assert.deepEqual(Array.from(result), ['100,1,100,1',2,true,1,false,Date.parse('2030-01-02T03:04:05Z')]);
+});
+
+test('solo avisa una vez tras un resultado de la generación correcta', async () => {
+  const context = worker();
+  const result = await run(context, `
+    const op={uploadKey:'4',evaluationId:4,state:'uploaded',status:'evaluating',runGeneration:1};
+    const item={status:'done',run_generation:2}; let resultGeneration=1, sounds=0;
+    fetchJson=async () => ({ok:true,data:{status:'done',run_generation:resultGeneration,score:87}});
+    updateOp=async (_, patch) => Object.assign(op,patch);
+    playDoneSound=async () => { sounds++; };
+    (async () => {
+      await applyEvaluation({...op},item);
+      const pending=[op.state,op.score,sounds,op.estimateUnavailable];
+      resultGeneration=2;
+      await applyEvaluation({...op},item); await applyEvaluation({...op},item);
+      return [...pending,op.state,op.score,sounds,op.notifiedGeneration];
+    })();
+  `);
+  assert.deepEqual(Array.from(result), ['uploaded',null,0,false,'done',87,1,2]);
+});
+
+test('une la inicialización y los segmentos en orden aunque terminen desordenados', async () => {
+  const context = worker();
+  const text = await run(context, `
+    let first, loadedLast;
+    const lastReady=new Promise(resolve => { loadedLast=resolve; });
+    sendProgress=() => {};
+    fetchBuffer=async url => {
+      if (url === 'first') return new Promise(resolve => { first=resolve; });
+      const bytes=await new Blob([url]).arrayBuffer();
+      if (url === 'last') loadedLast();
+      return bytes;
+    };
+    (async () => {
+      const download=assembleAudio({}, {initUrl:'init',fragmentUrls:['first','last']});
+      await lastReady;
+      first(await new Blob(['first']).arrayBuffer());
+      return (await download).text();
+    })();
+  `);
+  assert.equal(text, 'initfirstlast');
+});
+
+test('DASH toma la pista de audio y resuelve el fin de una repetición con el siguiente inicio', () => {
+  const context = worker();
+  context.sample = `<MPD mediaPresentationDuration="PT6S"><Period>
+    <AdaptationSet contentType="video"><Representation id="video"/></AdaptationSet>
+    <AdaptationSet contentType="audio"><Representation id="audio">
+      <SegmentTemplate initialization="$RepresentationID$-init.m4s" media="$Number%05d$-$Time$.m4s" startNumber="3">
+        <SegmentTimeline><S t="0" d="2" r="-1"/><S t="4" d="2"/></SegmentTimeline>
+      </SegmentTemplate>
+    </Representation></AdaptationSet></Period></MPD>`;
+  const plan = run(context, `parseDash(sample,'https://test.vsdpro.local/streamer/test/manifest.mpd')`);
+  assert.equal(new URL(plan.initUrl).pathname, '/streamer/test/audio-init.m4s');
+  assert.deepEqual(Array.from(plan.fragmentUrls, url => new URL(url).pathname.split('/').pop()),
+    ['00003-0.m4s','00004-2.m4s','00005-4.m4s']);
+});

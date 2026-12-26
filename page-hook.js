@@ -1,17 +1,224 @@
 (() => {
   'use strict';
-  const XHRopen=XMLHttpRequest.prototype.open,XHRheaders=XMLHttpRequest.prototype.setRequestHeader,XHRsend=XMLHttpRequest.prototype.send,originalFetch=window.fetch;
-  let port=null,currentStream='';const pending=[];
-  function absoluteUrl(v){try{return new URL(String(v),location.href).href;}catch{return'';}}
-  function streamId(url){const m=String(url).match(/\/streamer\/([^/]+)/i);return m?m[1]:'';}
-  function isManifest(u){return/\/manifest\.mpd(?:$|\?)/i.test(u);}function isMetadata(u){return/\/p-impl\/packages\/playback\/GetMedia(?:$|\?)/i.test(u);}function isStream(u){return/\/streamer\//i.test(u);}function tracked(u){return isManifest(u)||isMetadata(u)||isStream(u);}
-  function send(payload){if(port)port.postMessage(payload);else pending.push(payload);}
-  function capture(url,authorization,status,readBody){if(!tracked(url))return;if(authorization&&isStream(url))send({type:'verint-auth',url,authorization});if(status<200||status>=300||(!isManifest(url)&&!isMetadata(url)))return;Promise.resolve().then(readBody).then(text=>{if(!text)return;if(isManifest(url)){currentStream=streamId(url);send({type:'verint-manifest',url,authorization,text,streamId:currentStream});}else if(text.length<3000000)send({type:'verint-metadata',url,text,streamId:currentStream});}).catch(()=>{});}
-  function xhrText(xhr){try{if(!xhr.responseType||xhr.responseType==='text')return xhr.responseText;if(xhr.responseType==='json')return JSON.stringify(xhr.response);if(xhr.responseXML)return new XMLSerializer().serializeToString(xhr.responseXML);}catch{}return'';}
-  XMLHttpRequest.prototype.open=function(method,url){this.__verintUrl=absoluteUrl(url);this.__verintHeaders={};return XHRopen.apply(this,arguments);};
-  XMLHttpRequest.prototype.setRequestHeader=function(name,value){try{this.__verintHeaders[String(name).toLowerCase()]=String(value);}catch{}return XHRheaders.apply(this,arguments);};
-  XMLHttpRequest.prototype.send=function(){const url=this.__verintUrl||'';if(tracked(url))this.addEventListener('loadend',()=>{const h=this.__verintHeaders||{};capture(url,h.authorization||'',this.status,()=>xhrText(this));});return XHRsend.apply(this,arguments);};
-  window.fetch=async function(input,init){let url='';const headers=new Headers();try{if(input instanceof Request){url=input.url;input.headers.forEach((v,k)=>headers.set(k,v));}else{url=absoluteUrl(input);}if(init&&init.headers)new Headers(init.headers).forEach((v,k)=>headers.set(k,v));}catch{}const authorization=headers.get('Authorization')||'',response=await originalFetch.apply(this,arguments);if(tracked(url))capture(url,authorization,response.status,async()=>{if(isManifest(url)||isMetadata(url))return await response.clone().text();return'';});return response;};
-  window.addEventListener('message',event=>{if(event.source!==window||event.data?.source!=='verint-audio-bridge'||event.data?.type!=='port')return;port=event.ports[0];for(const item of pending.splice(0))port.postMessage(item);});
-  window.postMessage({source:'verint-audio-exporter',type:'ready'},'*');
+  const xhrPrototype = XMLHttpRequest.prototype;
+  const xhrOpen = xhrPrototype.open;
+  const xhrSetHeader = xhrPrototype.setRequestHeader;
+  const xhrSend = xhrPrototype.send;
+  const originalFetch = window.fetch;
+  const xhrRequests = new WeakMap();
+  const maxPendingMetadata = 8;
+  const pendingMessages = [];
+  const pendingMetadata = new Map();
+  let port, selection;
+  let selectionSequence = 0, selectionGroup = 0, metadataSequence = 0;
+
+  function parseUrl(input, base) {
+    try {
+      const url = new URL(input, base);
+      if (url.protocol === 'https:' || url.protocol === 'http:') return url;
+    } catch {}
+    return null;
+  }
+
+  function identifyStream(url) {
+    return url.pathname.match(/\/streamer\/([^/]+)\//i)?.[1] || '';
+  }
+
+  function isManifest(url) {
+    return /\/manifest\.mpd$/i.test(url.pathname);
+  }
+
+  function manifestIdentity(url) {
+    if (!url || !isManifest(url) || !identifyStream(url)) return '';
+    // GetMedia advertises the same playback hostname and path on a different protocol/port.
+    return url.hostname + url.pathname;
+  }
+
+  function requestTarget(input) {
+    const url = parseUrl(input, location.href);
+    if (!url) return null;
+    const streamId = identifyStream(url);
+    if (isManifest(url)) return {kind:'manifest', url:url.href, streamId, identity:manifestIdentity(url)};
+    if (/\/p-impl\/packages\/playback\/GetMedia$/i.test(url.pathname)) {
+      return {kind:'metadata', url:url.href};
+    }
+    return streamId ? {kind:'stream', url:url.href, streamId} : null;
+  }
+
+  function send(payload) {
+    if (port) port.postMessage(payload);
+    else pendingMessages.push(payload);
+  }
+
+  function startRequest(target) {
+    if (target.kind === 'manifest') {
+      const sameStream = target.identity && target.identity === selection?.identity;
+      const metadata = sameStream ? selection.metadata : pendingMetadata.get(target.identity);
+      if (!sameStream) {
+        selectionGroup++;
+        pendingMetadata.clear();
+      }
+      selection = {...target, selectionSequence:++selectionSequence, metadata, hasManifest:false};
+      send({type:'verint-selection', url:target.url, streamId:target.streamId, selectionSequence});
+      return selection;
+    }
+    if (target.kind === 'metadata') {
+      return {
+        ...target, selectionGroup, selectedIdentity:selection?.identity, metadataSequence:++metadataSequence,
+      };
+    }
+    return {...target, selectionSequence};
+  }
+
+  function metadataIdentity(text) {
+    if (!text || text.length >= 3000000) return '';
+    let document;
+    try {
+      document = JSON.parse(text);
+      if (typeof document === 'string') document = JSON.parse(document);
+    } catch {
+      return '';
+    }
+    if (!Array.isArray(document?.mediaInfo)) return '';
+    let identity = '';
+    for (const item of document.mediaInfo) {
+      if (typeof item?.HttpPath !== 'string') continue;
+      const url = parseUrl(item.HttpPath);
+      if (url?.username || url?.password) continue;
+      const candidate = manifestIdentity(url);
+      if (!candidate) continue;
+      if (identity && identity !== candidate) return '';
+      identity = candidate;
+    }
+    return identity;
+  }
+
+  function sendMetadata({url, text}) {
+    send({type:'verint-metadata', url, text, streamId:selection.streamId, selectionSequence});
+  }
+
+  function captureMetadata(request, text) {
+    if (request.selectionGroup < selectionGroup - 1) return;
+    const identity = metadataIdentity(text);
+    if (!identity) return;
+    const metadata = {url:request.url, text, sequence:request.metadataSequence};
+    if (identity === selection?.identity) {
+      // A GetMedia that preceded selection may belong to its immediate successor, but not a replay.
+      if (request.selectionGroup !== selectionGroup && request.selectedIdentity === identity) return;
+      if (selection.metadata?.sequence >= metadata.sequence) return;
+      selection.metadata = metadata;
+      if (selection.hasManifest) sendMetadata(metadata);
+    } else if (request.selectionGroup === selectionGroup) {
+      if (pendingMetadata.get(identity)?.sequence >= metadata.sequence) return;
+      pendingMetadata.delete(identity);
+      if (pendingMetadata.size === maxPendingMetadata) {
+        pendingMetadata.delete(pendingMetadata.keys().next().value);
+      }
+      pendingMetadata.set(identity, metadata);
+    }
+  }
+
+  function capture(request, authorization, status, readBody) {
+    if (request.kind !== 'metadata') {
+      if (!request.streamId || request.selectionSequence !== selectionSequence ||
+          request.streamId !== selection?.streamId) return;
+      if (authorization) send({type:'verint-auth', url:request.url, authorization, selectionSequence});
+      if (request.kind !== 'manifest') return;
+    } else if (request.selectionGroup < selectionGroup - 1) {
+      return;
+    }
+    if (status < 200 || status >= 300) return;
+    let body;
+    try { body = readBody(); } catch { return; }
+    Promise.resolve(body).then(text => {
+      if (!text) return;
+      if (request.kind === 'metadata') {
+        captureMetadata(request, text);
+      } else if (request === selection) {
+        send({
+          type:'verint-manifest', url:request.url, authorization, text,
+          streamId:request.streamId, selectionSequence,
+        });
+        selection.hasManifest = true;
+        if (selection.metadata) sendMetadata(selection.metadata);
+      }
+    }).catch(() => {});
+  }
+
+  function xhrText(xhr) {
+    if (!xhr.responseType || xhr.responseType === 'text') return xhr.responseText;
+    if (xhr.responseType === 'json') return JSON.stringify(xhr.response);
+    if (xhr.responseXML) return new XMLSerializer().serializeToString(xhr.responseXML);
+    return '';
+  }
+
+  xhrPrototype.open = function(method, url) {
+    const previous = xhrRequests.get(this);
+    const target = requestTarget(url);
+    xhrRequests.set(this, target);
+    try {
+      const result = xhrOpen.apply(this, arguments);
+      if (previous?.onLoadEnd) this.removeEventListener('loadend', previous.onLoadEnd);
+      return result;
+    } catch (error) {
+      if (xhrRequests.get(this) === target) xhrRequests.set(this, previous);
+      throw error;
+    }
+  };
+
+  xhrPrototype.setRequestHeader = function(name, value) {
+    const result = xhrSetHeader.apply(this, arguments);
+    const target = xhrRequests.get(this);
+    if (target?.streamId && String(name).toLowerCase() === 'authorization') {
+      target.authorization = String(value);
+    }
+    return result;
+  };
+
+  xhrPrototype.send = function() {
+    const target = xhrRequests.get(this);
+    if (!target || target.onLoadEnd) return xhrSend.apply(this, arguments);
+    const request = startRequest(target);
+    const authorization = target.authorization || '';
+    target.onLoadEnd = () => {
+      if (xhrRequests.get(this) !== target || this.readyState !== XMLHttpRequest.DONE) return;
+      this.removeEventListener('loadend', target.onLoadEnd);
+      capture(request, authorization, this.status, () => xhrText(this));
+    };
+    this.addEventListener('loadend', target.onLoadEnd);
+    try {
+      return xhrSend.apply(this, arguments);
+    } catch (error) {
+      this.removeEventListener('loadend', target.onLoadEnd);
+      target.onLoadEnd = null;
+      throw error;
+    }
+  };
+
+  window.fetch = async function(input, init) {
+    const isRequest = input instanceof Request;
+    const target = requestTarget(isRequest ? input.url : input);
+    let authorization = '';
+    if (target?.streamId) {
+      try {
+        if (isRequest) authorization = input.headers.get('Authorization') || '';
+        if (init?.headers) authorization = new Headers(init.headers).get('Authorization') ?? authorization;
+      } catch {}
+    }
+    const request = target && startRequest(target);
+    const response = await originalFetch.apply(this, arguments);
+    if (request) capture(request, authorization, response.status, () => response.clone().text());
+    return response;
+  };
+
+  window.addEventListener('message', event => {
+    if (port || event.source !== window || event.origin !== location.origin ||
+        event.data?.source !== 'verint-audio-bridge' || event.data.type !== 'port' || !event.ports[0]) {
+      return;
+    }
+    port = event.ports[0];
+    for (const item of pendingMessages) port.postMessage(item);
+    pendingMessages.length = 0;
+  });
+  window.postMessage({source:'verint-audio-exporter', type:'ready'}, '*');
 })();

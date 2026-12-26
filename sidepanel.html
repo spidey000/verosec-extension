@@ -34,9 +34,13 @@
       <p class="label">Llamada actual en Verint</p>
       <p id="active-text" class="small muted">Buscando el reproductor…</p>
       <label class="toggle"><span>Llamada previa</span><input id="previous-call" type="checkbox" disabled></label>
-      <button id="extract-btn" class="primary" type="button" disabled>Extraer y encolar llamada</button>
+      <div class="call-actions">
+        <button id="extract-btn" class="primary" type="button" disabled>Extraer y encolar llamada</button>
+        <button id="download-btn" class="secondary" type="button" disabled>Descargar MP4</button>
+      </div>
       <div id="progress-wrap" class="progress" hidden><div id="progress-bar"></div></div>
       <p id="upload-status" class="status-line" role="status"></p>
+      <p id="download-status" class="status-line" role="status"></p>
     </section>
     <nav class="tabs" aria-label="Vistas de evaluaciones">
       <button class="tab active" data-tab="active" type="button">En curso</button>
@@ -44,11 +48,19 @@
       <button class="tab" data-tab="history" type="button">Histórico</button>
     </nav>
     <section id="list-view">
+      <p id="operation-status" class="status-line" role="status"></p>
       <div id="eval-list" class="list"><div class="empty">Cargando…</div></div>
     </section>
     <article id="detail-view" hidden>
       <button id="back-btn" class="back" type="button" aria-label="Volver a la lista">←</button>
-      <div id="detail-content"><div class="empty">Cargando evaluación…</div></div>
+      <div id="detail-content">
+        <h2 id="detail-title" class="detail-title" hidden></h2>
+        <div id="detail-state"></div>
+        <p id="detail-load-status" class="status-line" role="status"></p>
+        <p id="detail-feedback" class="status-line" role="status"></p>
+        <div id="detail-audio-slot"></div>
+        <div id="detail-result"></div>
+      </div>
     </article>
   </main>
 </body>
