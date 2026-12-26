@@ -49,7 +49,8 @@
     const order = message.type === 'verint-fetch-media'
       ? {source: 'verint-audio-bridge', type: 'fetch-media', requestId: message.requestId,
           urls: Array.isArray(message.urls) ? message.urls : [], headers: message.headers || {}}
-      : {source: 'verint-audio-bridge', type: 'capture-media', requestId: message.requestId, captureId: message.captureId};
+      : {source: 'verint-audio-bridge', type: 'capture-media', requestId: message.requestId, captureId: message.captureId,
+          trackIndex:message.trackIndex, trackCount:message.trackCount};
     if (port) port.postMessage(order);
     else pendingOrders.push(order);
   });

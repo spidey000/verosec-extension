@@ -92,12 +92,37 @@ function parseDash(xml, manifestUrl, authorization) {
   const periods = [...xml.matchAll(/<Period\b[^>]*>/gi)];
   if (!mpd || attr(mpd,'type') === 'dynamic' || periods.length > 1) throw unsupported();
   const adaptations = [...xml.matchAll(/(<AdaptationSet\b[^>]*>)([\s\S]*?)<\/AdaptationSet>/gi)];
-  const audio = adaptations.find(([, tag, body]) =>
+  const audio = adaptations.filter(([, tag, body]) =>
     attr(tag, 'contentType') === 'audio' || attr(tag, 'mimeType').startsWith('audio/') ||
     /<Representation\b[^>]*\smimeType\s*=\s*['"]audio\//i.test(body));
-  if (!audio && adaptations.length > 1) throw unsupported();
-  const scope = audio?.[0] ?? adaptations[0]?.[0] ?? xml;
-  const representation = scope.match(/(<Representation\b[^>]*?)(?:\/>|>([\s\S]*?)<\/Representation>)/i);
+  if (!audio.length && adaptations.length > 1) throw unsupported();
+  const scopes = audio.length ? audio.map(([scope]) => scope) : [adaptations[0]?.[0] ?? xml];
+  const totalSeconds = isoSeconds(attr(periods[0]?.[0],'duration')) ?? isoSeconds(attr(mpd,'mediaPresentationDuration'));
+  const streamId = streamIdFromUrl(manifestUrl);
+  if (!streamId) throw unsupported();
+  let tracks;
+  try {
+    tracks = scopes.map(scope => parseDashTrack(scope, manifestUrl, totalSeconds, unsupported));
+  } catch (error) {
+    if (scopes.length > 1) throw new OriginalTracksError('DASH contiene varias pistas y no se pudieron localizar todas.');
+    throw error;
+  }
+  return {manifestUrl, authorization, streamId, totalSeconds, ...tracks[0], ...(tracks.length > 1 && {tracks})};
+}
+
+class OriginalTracksError extends Error {}
+
+function parseDashTrack(scope, manifestUrl, totalSeconds, unsupported) {
+  const representations = [...scope.matchAll(/(<Representation\b[^>]*?)(?:\/>|>([\s\S]*?)<\/Representation>)/gi)];
+  function channels(representation) {
+    const tag = representation[2]?.match(/<AudioChannelConfiguration\b[^>]*>/i)?.[0];
+    return attr(tag, 'schemeIdUri') === 'urn:mpeg:dash:23003:3:audio_channel_configuration:2011' ?
+      Number(attr(tag, 'value')) || 0 : 0;
+  }
+  let representation = representations[0];
+  for (const candidate of representations.slice(1)) {
+    if (channels(candidate) > channels(representation)) representation = candidate;
+  }
   if (!representation) throw unsupported();
   const templatePattern = /(<SegmentTemplate\b[^>]*?)(?:\/>|>([\s\S]*?)<\/SegmentTemplate>)/i;
   const own = representation[2]?.match(templatePattern);
@@ -107,7 +132,6 @@ function parseDash(xml, manifestUrl, authorization) {
   let number = Number(option('startNumber') || 1);
   const offset = Number(option('presentationTimeOffset') || 0), id = attr(representation[1], 'id');
   const bandwidth = attr(representation[1], 'bandwidth');
-  const totalSeconds = isoSeconds(attr(periods[0]?.[0],'duration')) ?? isoSeconds(attr(mpd,'mediaPresentationDuration'));
   const end = totalSeconds == null ? null : offset + totalSeconds * timescale;
   if (!media || !initialization || !Number.isSafeInteger(timescale) || timescale <= 0 ||
       !Number.isSafeInteger(number) || number < 0 || !Number.isSafeInteger(offset) || offset < 0) throw unsupported();
@@ -139,9 +163,7 @@ function parseDash(xml, manifestUrl, authorization) {
     if (!Number.isSafeInteger(duration) || duration <= 0 || end == null) throw unsupported();
     append(Math.ceil((end-offset)/duration), offset, duration);
   }
-  const streamId = streamIdFromUrl(manifestUrl);
-  if (!streamId) throw unsupported();
-  return {manifestUrl, authorization, streamId, initUrl, fragmentUrls, totalSeconds};
+  return {initUrl, fragmentUrls};
 }
 async function requestName(tabId) {
   const [result] = await chrome.scripting.executeScript({target:{tabId}, func:() => prompt('Nombre del archivo MP4', 'llamada-verint')});
@@ -269,7 +291,8 @@ function handlePageOrderMessage(message, sender) {
   if (!entry || sender.tab?.id !== entry.tabId) return;
   entry.touch();
   if (message.type === 'verint-media-error') {
-    entry.settle(new Error(message.message || 'No se pudo descargar el audio desde la página.'));
+    const ErrorType = message.originalTracks ? OriginalTracksError : Error;
+    entry.settle(new ErrorType(message.message || 'No se pudo descargar el audio desde la página.'));
     return;
   }
   if (message.type === 'verint-media-complete') {
@@ -305,9 +328,9 @@ function pageFetchBuffers(selection, urls, headers) {
   return pageOrder(selection.tabId, selection.frameId, {mode:'fetch', total:urls.length,
     message:{type:'verint-fetch-media', urls, headers}}, 300000);
 }
-async function pageCaptureMedia(selection, captureId) {
+async function pageCaptureMedia(selection, captureId, trackIndex, trackCount) {
   const result = await pageOrder(selection.tabId, selection.frameId, {mode:'capture', total:null,
-    message:{type:'verint-capture-media', captureId}}, 300000);
+    message:{type:'verint-capture-media', captureId, trackIndex, trackCount}}, 300000);
   return result?.buffer ?? result;
 }
 function urlExtension(url) {
@@ -352,10 +375,13 @@ function parseHls(text, playlistUrl) {
   if (typeof text !== 'string' || !text.includes('#EXTM3U')) throw new Error('Lista HLS no compatible.');
   const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   if (lines.some(line => line.startsWith('#EXT-X-STREAM-INF'))) {
-    const mediaAudio = lines.find(line => line.startsWith('#EXT-X-MEDIA:') && /TYPE=AUDIO/i.test(line) && /URI=/i.test(line));
-    if (mediaAudio) {
-      const uri = hlsAttribute(mediaAudio, 'URI');
-      if (uri) return {kind:'master', variantUrl:new URL(uri, playlistUrl).href};
+    const renditions = lines.filter(line => line.startsWith('#EXT-X-MEDIA:') && hlsAttribute(line, 'TYPE') === 'AUDIO');
+    const variants = new Set();
+    const inBandGroups = new Set();
+    for (const rendition of renditions) {
+      const uri = hlsAttribute(rendition, 'URI');
+      if (uri) variants.add(new URL(uri, playlistUrl).href);
+      else inBandGroups.add(hlsAttribute(rendition, 'GROUP-ID'));
     }
     let best = '', bestScore = -1;
     for (let i = 0; i < lines.length; i++) {
@@ -367,13 +393,22 @@ function parseHls(text, playlistUrl) {
         break;
       }
       if (!uri) continue;
+      const group = hlsAttribute(lines[i], 'AUDIO');
+      if (inBandGroups.delete(group)) variants.add(new URL(uri, playlistUrl).href);
       const score = (/CODECS=.*(?:mp4a|aac|opus|mp3)/i.test(lines[i]) ? 2 : 0) + (/AUDIO=/i.test(lines[i]) ? 1 : 0);
       if (score > bestScore) { bestScore = score; best = new URL(uri, playlistUrl).href; }
     }
-    if (!best) throw new Error('Lista HLS maestra sin variantes.');
-    return {kind:'master', variantUrl:best};
+    if (inBandGroups.size) throw new OriginalTracksError('HLS anuncia pistas de audio sin una variante que las contenga.');
+    if (!variants.size && best) variants.add(best);
+    if (!variants.size) throw new Error('Lista HLS maestra sin variantes.');
+    return {kind:'master', variantUrls:[...variants]};
   }
-  const initLine = lines.find(line => line.startsWith('#EXT-X-MAP:'));
+  const initMaps = lines.filter(line => line.startsWith('#EXT-X-MAP:'));
+  if (lines.some(line => line.startsWith('#EXT-X-BYTERANGE:')) || initMaps.length > 1 ||
+      (initMaps[0] && hlsAttribute(initMaps[0], 'BYTERANGE'))) {
+    throw new OriginalTracksError('No se puede conservar el audio original de esta lista HLS con rangos o varias inicializaciones.');
+  }
+  const initLine = initMaps[0];
   const initUrl = initLine ? new URL(hlsAttribute(initLine, 'URI'), playlistUrl).href : '';
   const mediaSequenceLine = lines.find(line => line.startsWith('#EXT-X-MEDIA-SEQUENCE:'));
   const mediaSequence = Number(mediaSequenceLine?.split(':')[1] || 0) || 0;
@@ -446,41 +481,53 @@ async function loadPlanBuffer(selection, plan, url, info) {
     info.capture = true;
     sendProgress(selection, {stage:'capturing', percent:0, method:info.method, fallback:false,
       message:`Capturando ${info.method}…`});
-    return pageCaptureMedia(selection, url.slice(8));
+    return pageCaptureMedia(selection, url.slice(8), plan.trackIndex, plan.trackCount);
   }
+  const authorization = isAllowedMediaUrl(url) && isAllowedMediaUrl(plan.manifestUrl) &&
+    new URL(url).origin !== new URL(plan.manifestUrl).origin ? '' : plan.authorization;
   if (isAllowedMediaUrl(url) || !/^(blob:|data:|capture:)/i.test(String(url || ''))) {
-    try { return await fetchBuffer(url, plan.authorization); }
+    try { return await fetchBuffer(url, authorization); }
     catch (error) {
       if (selection?.tabId == null) throw error;
-      try { return await pageFetchOne(selection, url, plan.authorization, info); }
+      try { return await pageFetchOne(selection, url, authorization, info); }
       catch (fallbackError) {
         throw new Error(`No se pudo descargar el audio (${error.message}). Respaldo desde la página: ${fallbackError.message}`);
       }
     }
   }
-  return pageFetchOne(selection, url, plan.authorization, info);
+  return pageFetchOne(selection, url, authorization, info);
 }
-async function resolveHlsPlan(selection, plan, info) {
-  const target = plan.variantUrl || plan.manifestUrl;
-  const buffer = await loadPlanBuffer(selection, plan, target, info);
-  const text = new TextDecoder().decode(buffer);
-  const playlist = parseHls(text, target);
-  if (playlist.kind === 'master') throw new Error('Lista HLS maestra sin variante de audio.');
-  return playlist;
+async function readHlsPlaylist(selection, plan, url, info) {
+  const buffer = await loadPlanBuffer(selection, plan, url, info);
+  return parseHls(new TextDecoder().decode(buffer), url);
 }
-async function assembleAudio(selection, planInput, maxBytes = Infinity, info = {}) {
-  let plan = planInput;
+async function expandTrackPlans(selection, plan, info, localOnly) {
+  const split = tracks => {
+    if (tracks.length > 1) {
+      info.multipleTracks = true;
+      if (!localOnly) throw new OriginalTracksError('Hay varias pistas originales. Usa la descarga local para guardar todas por separado.');
+    }
+    return tracks;
+  };
+  if (plan.tracks) return split(plan.tracks).map(track => ({...plan, ...track}));
+  if (plan.kind !== 'hls' || !plan.needsPlaylist) return [plan];
+  const root = plan.variantUrls ? {kind:'master', variantUrls:plan.variantUrls} :
+    await readHlsPlaylist(selection, plan, plan.manifestUrl, info);
+  const mediaPlan = playlist => ({...plan, ...playlist, needsPlaylist:false, mimeType:hlsMimeType(playlist)});
+  if (root.kind !== 'master') return [mediaPlan(root)];
+  const tracks = [];
+  for (const url of split(root.variantUrls)) {
+    const playlist = await readHlsPlaylist(selection, plan, url, info);
+    if (playlist.kind === 'master') throw new OriginalTracksError('No se pudieron identificar todas las pistas HLS.');
+    tracks.push(mediaPlan(playlist));
+  }
+  return tracks;
+}
+async function assembleAudio(selection, plan, maxBytes = Infinity, info = {}) {
   info.method ??= plan.method || (plan.kind === 'dash' ? 'DASH' : plan.kind || 'audio');
   info.transport ??= 'service-worker';
   info.usedPage ??= false;
   info.fallback ??= false;
-  if (plan.kind === 'hls' && plan.needsPlaylist) {
-    sendProgress(selection, {stage:'downloading', percent:0, method:info.method, message:'Capturando HLS: leyendo la lista…'});
-    const playlist = await resolveHlsPlan(selection, plan, info);
-    plan = {...plan, initUrl:playlist.initUrl || '', fragmentUrls:playlist.fragmentUrls || [],
-      totalSeconds:playlist.totalSeconds ?? plan.totalSeconds ?? null, keys:playlist.keys || [],
-      mimeType:plan.mimeType || hlsMimeType(playlist), needsPlaylist:false};
-  }
   const hasInit = Boolean(plan.initUrl);
   const fragmentUrls = Array.isArray(plan.fragmentUrls) ? plan.fragmentUrls : [];
   const total = fragmentUrls.length + (hasInit ? 1 : 0);
@@ -593,12 +640,30 @@ async function uploadOperation(op) {
   }
   if (!op.audioBlob) return failUpload(op, 'No se conserva el audio temporal para reintentar.');
   if (op.audioBlob.size > MAX_UPLOAD) return failUpload(op, 'El audio supera el límite de 50 MiB de Verosec.');
-  await updateOp(op.uploadKey, {state:'uploading', attempts:(op.attempts||0)+1, nextRetryAt:0, updatedAt:Date.now()});
+  let {callMetadata} = op;
+  const needsTimingDecision = callMetadata?.extraction_finished_at && !callMetadata.upload_started_at;
+  let supportsTiming = false;
+  if (needsTimingDecision) {
+    const health = await fetchJson(environment, '/api/health', {signal:AbortSignal.timeout(5000)}).catch(() => null);
+    supportsTiming = health?.ok && health.data.call_metadata_timestamps === true;
+  }
+  const startedAt = Date.now();
+  const patch = {state:'uploading', attempts:(op.attempts||0)+1, nextRetryAt:0, updatedAt:startedAt};
+  if (needsTimingDecision) {
+    // Persist the exact payload before the first POST, including the legacy decision.
+    if (supportsTiming) callMetadata = {...callMetadata, upload_started_at:new Date(startedAt).toISOString()};
+    else {
+      const {extract_button_pressed_at, extraction_finished_at, ...legacyMetadata} = callMetadata;
+      callMetadata = Object.keys(legacyMetadata).length ? legacyMetadata : null;
+    }
+    patch.callMetadata = callMetadata;
+  }
+  await updateOp(op.uploadKey, patch);
   const body = new FormData();
   body.append('file', op.audioBlob, `${op.userFilename}${op.fileExtension || extensionForMime(op.audioBlob.type)}`);
   body.append('user_filename', op.userFilename);
   body.append('previous_call', op.previousCall ? 'true' : 'false');
-  if (op.callMetadata) body.append('call_metadata', JSON.stringify(op.callMetadata));
+  if (callMetadata) body.append('call_metadata', JSON.stringify(callMetadata));
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 120000);
   let response;
@@ -661,7 +726,7 @@ async function changeRowPick(message) {
 }
 
 async function handleTab(selection, localOnly = false) {
-  const {tabId, streamId, environment, previousCall} = selection;
+  const {tabId, streamId, environment, previousCall, extractButtonPressedAt} = selection;
   if (busyTabs.has(tabId)) throw new Error('Ya se está preparando esta pestaña.');
   busyTabs.add(tabId);
   try {
@@ -669,6 +734,9 @@ async function handleTab(selection, localOnly = false) {
     const initial = await confirmedCall(tabId, streamId);
     if (activeRowPick(initial)) throw new Error('Selecciona una fila o cancela la selección antes de extraer.');
     const {plan, metadata, frameId} = initial;
+    if (plan.kind === 'stream' && selection.allowMixedCapture !== true) {
+      throw new OriginalTracksError('La captura en tiempo real no puede garantizar las pistas originales.');
+    }
     const targetSelection = {...selection, frameId};
     const revalidate = async () => {
       if (environment !== await selectedEnvironment()) throw new Error('El entorno cambió. Confirma de nuevo.');
@@ -690,36 +758,52 @@ async function handleTab(selection, localOnly = false) {
       message:'Preparando la extracción del audio.'});
     const info = {method:plan.method || plan.kind || 'audio'};
     const maxBytes = localOnly ? Infinity : MAX_UPLOAD;
-    let audioBlob;
+    const extractTracks = async candidate => {
+      const tracks = await expandTrackPlans(targetSelection, candidate, info, localOnly);
+      const files = [];
+      for (const track of tracks) {
+        const blob = await extractPlan(targetSelection, track, maxBytes, info);
+        files.push({blob, extension:extensionForMime(info.mimeType || blob.type)});
+      }
+      return files;
+    };
+    let files;
     try {
-      audioBlob = await extractPlan(targetSelection, plan, maxBytes, info);
+      files = await extractTracks(plan);
     } catch (primaryError) {
       const {fallbackPlan:fallback} = await revalidate();
-      if (!fallback || fallback === plan || plan.kind === 'stream') throw primaryError;
+      if (!fallback || fallback.kind === 'stream' || fallback === plan || plan.kind === 'stream' ||
+          info.multipleTracks || primaryError instanceof OriginalTracksError) throw primaryError;
       info.usedFallbackPlan = true;
       info.fallback = true;
       info.method = fallback.method || fallback.kind || 'respaldo';
-      info.transport = fallback.kind === 'stream' ? 'tabCapture' : (fallback.kind === 'mse' || fallback.kind === 'blob' ? 'capture' : 'page');
+      info.transport = fallback.kind === 'mse' || fallback.kind === 'blob' ? 'capture' : 'page';
       sendProgress(selection, {stage:'downloading', percent:0, fallback:true, method:info.method,
         message:`La descarga directa falló (${primaryError.message}). Usando respaldo: ${info.method}.`});
-      audioBlob = await extractPlan(targetSelection, fallback, maxBytes, info);
+      files = await extractTracks(fallback);
     }
+    const extractionFinishedAt = localOnly ? null : new Date().toISOString();
     await revalidate();
-    const extension = extensionForMime(info.mimeType || audioBlob.type);
     const fallbackNote = info.fallback ?
       ` Respaldo: ${info.transport === 'tabCapture' ? 'captura en tiempo real' :
         info.transport === 'page' ? 'descarga desde la página' :
         info.transport === 'cache' ? 'respuestas del reproductor' : 'captura de la página'}.` : '';
     if (localOnly) {
-      await downloadLocal(audioBlob, baseName, extension);
+      for (const [index, {blob, extension}] of files.entries()) {
+        const name = files.length > 1 ? `${baseName.slice(0, 40)}-pista-${index + 1}` : baseName;
+        await downloadLocal(blob, name, extension);
+      }
       sendProgress(selection, {stage:'done', percent:100, method:info.method,
-        message:`Descarga iniciada (${info.method}).${fallbackNote}`});
-      return;
+        message:`${files.length > 1 ? `${files.length} pistas originales: descargas iniciadas` : 'Descarga iniciada'} (${info.method}).${fallbackNote}`});
+      return {ok:true, downloads:files.length};
     }
+    const [{blob:audioBlob, extension}] = files;
+    const callMetadata = {...metadata, extraction_finished_at:extractionFinishedAt};
+    if (extractButtonPressedAt) callMetadata.extract_button_pressed_at = extractButtonPressedAt;
     const now = Date.now();
     const duplicate = await insertOperation({uploadKey:crypto.randomUUID(), environment, streamId, userFilename:baseName,
       fileExtension:extension, mimeType:info.mimeType || audioBlob.type || '', extractionMethod:info.method,
-      previousCall:Boolean(previousCall), callMetadata:metadata, createdAt:now, updatedAt:now,
+      previousCall:Boolean(previousCall), callMetadata, createdAt:now, updatedAt:now,
       state:'prepared', attempts:0, nextRetryAt:0, audioBlob});
     if (duplicate) return reportExisting(selection, duplicate);
     sendProgress(selection, {stage:'done', percent:100, method:info.method,
@@ -747,6 +831,8 @@ async function getActiveMedia() {
   return {mediaStatus:'ready', callMetadata, rowPick:activeRowPick(state)?.id, active:{
     tabId:tab.id, streamId:plan.streamId, fragments, totalSeconds:plan.totalSeconds ?? null,
     method:plan.method || plan.kind || 'audio',
+    originalTrackFiles:plan.tracks?.length || plan.variantUrls?.length || null,
+    mixedCapture:plan.kind === 'stream',
     extension:extensionForMime(plan.mimeType || ''),
     suggestedName:suggestCallFilename(callMetadata, await selectedFilenameFields()),
   }};
@@ -773,6 +859,7 @@ function readyAt(item) {
 async function applyEvaluation(op, data, queueItem, total) {
   const status = data.status;
   const generation = data.run_generation ?? op.runGeneration ?? null;
+  const estimatedReadyAt = readyAt(queueItem);
   const patch = {
     status, runGeneration:generation, queueState:queueItem?.queue_state ?? null,
     position:queueItem?.position ?? null, total:queueItem ? total : null,
@@ -780,7 +867,8 @@ async function applyEvaluation(op, data, queueItem, total) {
     deepseekMaxAttempts:data.deepseek_max_attempts ?? null,
     state:status === 'done' || status === 'error' ? status : 'uploaded',
     score:data.evaluation?.score ?? data.score ?? null,
-    estimatedReadyAt:readyAt(queueItem), estimateUnavailable:false,
+    estimatedReadyAt, estimateSamples:estimatedReadyAt === null ? null : queueItem.estimate.sample_count ?? null,
+    estimateUnavailable:false,
   };
   if (status === 'done' && operationEnvironment(op) === 'dev') {
     let result;
@@ -809,7 +897,7 @@ async function pollById(op, environment) {
   const response = await fetchJson(environment, path);
   if (response.status === 404) {
     await updateOp(op.uploadKey, {status:'withdrawn', state:'withdrawn', queueState:null, position:null, total:null,
-      estimatedReadyAt:null, estimateUnavailable:false, errorMessage:'La evaluación ya no existe o fue retirada.',
+      estimatedReadyAt:null, estimateSamples:null, estimateUnavailable:false, errorMessage:'La evaluación ya no existe o fue retirada.',
       updatedAt:Date.now(), lastSyncAt:Date.now()});
     return true;
   }
@@ -835,7 +923,7 @@ async function pollLoop() {
         let changed = false;
         for (const op of batch) {
           if (op.estimateUnavailable && op.estimatedReadyAt == null) continue;
-          await updateOp(op.uploadKey, {estimateUnavailable:true, estimatedReadyAt:null});
+          await updateOp(op.uploadKey, {estimateUnavailable:true, estimatedReadyAt:null, estimateSamples:null});
           changed = true;
         }
         if (changed) broadcast({type:'STATE_UPDATED'});
@@ -917,7 +1005,7 @@ async function panelAction(message) {
   if (message.environment !== environment) throw new Error('El entorno cambió. Abre de nuevo el panel.');
   if (message.type === 'GET_STATE') return getState(environment);
   if (message.type === 'EXTRACT_ACTIVE' || message.type === 'DOWNLOAD_ACTIVE') {
-    await handleTab(message, message.type === 'DOWNLOAD_ACTIVE');
+    return await handleTab(message, message.type === 'DOWNLOAD_ACTIVE') || {ok:true};
   } else if (message.type === 'START_ROW_PICK' || message.type === 'CANCEL_ROW_PICK') {
     await serializePlayerEvent(message.tabId, () => changeRowPick(message));
   } else if (message.type === 'DOWNLOAD_OPERATION') {
@@ -949,7 +1037,7 @@ async function panelAction(message) {
     const op = (await getOps()).find(op => operationEnvironment(op) === environment && String(op.evaluationId) === id);
     if (op) await updateOp(op.uploadKey, {
       state:'uploaded', status:response.data.status || (message.action === 'transcribe' ? 'transcribing' : 'evaluating'),
-      queueState:null, position:null, total:null, errorMessage:null, estimatedReadyAt:null,
+      queueState:null, position:null, total:null, errorMessage:null, estimatedReadyAt:null, estimateSamples:null,
       estimateUnavailable:false, updatedAt:Date.now(),
     });
     broadcast({type:'STATE_UPDATED'});
@@ -970,7 +1058,7 @@ function isHlsMediaUrl(url) {
   try { return /\.m3u8(?:[?#]|$)/i.test(new URL(url).href); } catch { return false; }
 }
 function buildMediaPlan(message, authorization, streamId) {
-  const {url = '', kind = '', mimeType = '', playlistText = '', source = '', captureId = ''} = message;
+  const {url = '', kind = '', mimeType = '', playlistText = '', source = '', captureId = '', trackMimes} = message;
   const normalizedKind = kind || (isHlsMediaUrl(url) ? 'hls' : '');
   if (normalizedKind === 'stream' || source === 'srcObject') {
     return {kind:'stream', method:'Captura en tiempo real', manifestUrl:'', initUrl:'', fragmentUrls:[],
@@ -978,20 +1066,26 @@ function buildMediaPlan(message, authorization, streamId) {
   }
   if (normalizedKind === 'hls' || isHlsMediaUrl(url)) {
     const base = {kind:'hls', method:'HLS', manifestUrl:url, authorization, streamId, initUrl:'',
-      fragmentUrls:[], totalSeconds:null, mimeType:'', needsPlaylist:true, variantUrl:'', keys:[]};
+      fragmentUrls:[], totalSeconds:null, mimeType:'', needsPlaylist:true, keys:[]};
     if (playlistText) {
       try {
         const playlist = parseHls(playlistText, url);
-        if (playlist.kind === 'master') return {...base, variantUrl:playlist.variantUrl};
+        if (playlist.kind === 'master') return {...base, variantUrls:playlist.variantUrls};
         return {...base, ...playlist, needsPlaylist:false, mimeType:hlsMimeType(playlist)};
-      } catch { return null; }
+      } catch (error) {
+        if (error instanceof OriginalTracksError) return base;
+        return null;
+      }
     }
     return base;
   }
   if (normalizedKind === 'mse' || source === 'mse' || url.startsWith('mse:')) {
     if (!captureId) return null;
+    const trackCount = Array.isArray(trackMimes) && trackMimes.length ? trackMimes.length : 1;
+    const tracks = trackCount > 1 ? trackMimes.map((mime, trackIndex) => ({trackIndex, mimeType:mime || 'audio/mp4'})) : null;
     return {kind:'mse', method:'MediaSource', manifestUrl:url, authorization, streamId,
-      initUrl:`capture:${captureId}`, fragmentUrls:[], totalSeconds:null, mimeType:mimeType || 'audio/mp4', captureId};
+      initUrl:`capture:${captureId}`, fragmentUrls:[], totalSeconds:null, mimeType:mimeType || 'audio/mp4',
+      captureId, trackCount, ...(tracks && {tracks})};
   }
   if (normalizedKind === 'blob' || url.startsWith('blob:') || url.startsWith('data:') || source === 'blob') {
     if (!captureId && !url) return null;
@@ -1022,6 +1116,8 @@ async function recordMediaEvent(message, {tabId, documentId, frameId}, state) {
     Number.isSafeInteger(state.selectionSequence) && state.selectionSequence >= 1);
   const captureLike = kind => kind === 'mse' || kind === 'blob' || kind === 'stream';
   const primaryKind = state?.plan?.kind;
+  if (dashFlow && state.mediaStatus === 'original-tracks-unavailable') return;
+  if (primaryKind === 'hls' && state.plan.variantUrls?.includes(url)) return;
   const protectPrimary = dashFlow && state.mediaStatus === 'ready' && (primaryKind === 'dash' || primaryKind === 'hls');
   if (dashFlow && state.mediaStatus === 'loading') {
     if (!plan) return;
@@ -1129,13 +1225,20 @@ async function recordPlayerEvent(message, {tab:{id:tabId}, documentId, frameId})
       plan.kind = 'dash';
       plan.method = 'DASH';
       plan.mimeType = 'audio/mp4';
-      if (isAllowedMediaUrl(plan.initUrl) && plan.fragmentUrls.every(isAllowedMediaUrl)) {
+      if ((plan.tracks || [plan]).every(track =>
+        isAllowedMediaUrl(track.initUrl) && track.fragmentUrls.every(isAllowedMediaUrl))) {
         state.plan = plan;
         state.mediaStatus = 'ready';
-      } else if (!promoteFallback(state)) {
-        state.mediaStatus = 'unsupported';
+      } else if (plan.tracks || !promoteFallback(state)) {
+        state.mediaStatus = plan.tracks ? 'original-tracks-unavailable' : 'unsupported';
+        if (plan.tracks) delete state.fallbackPlan;
       }
-    } catch { if (!promoteFallback(state)) state.mediaStatus = 'unsupported'; }
+    } catch (error) {
+      if (error instanceof OriginalTracksError) {
+        delete state.fallbackPlan;
+        state.mediaStatus = 'original-tracks-unavailable';
+      } else if (!promoteFallback(state)) state.mediaStatus = 'unsupported';
+    }
     delete state.authorization;
   } else if (type === 'verint-auth' && streamIdFromUrl(url) === streamId && typeof authorization === 'string') {
     if (state.plan) state.plan.authorization = authorization;

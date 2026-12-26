@@ -9,7 +9,14 @@
 .eval-title{display:block}
 .eval-card-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
 .badge-withdrawn{background:#292929;color:#d4d4d4}
-.estimate{margin:6px 0 0}
+.queue-timing{display:flex;align-items:stretch;flex-wrap:wrap;gap:6px;margin-top:8px}
+.time-metric{display:grid;align-content:center;gap:2px;min-width:0;padding:4px 8px;border:1px solid #3c3c3c;border-radius:8px;background:#232323}
+.time-label,.timing-note{color:#bdbdbd;font-size:11px}
+.time-metric strong{font-size:13px;font-variant-numeric:tabular-nums}
+.time-metric .overdue{color:#ffc86b}
+.queue-stage{align-self:center;padding:3px 7px;border-radius:999px;background:#342b1d;color:#ffd18b;font-size:11px;white-space:nowrap}
+.queue-stage.running{background:#163749;color:#a8e1ff}
+.timing-note{margin:4px 0 0}
 #filename-form{margin-top:14px}
 #filename-fields{margin:0 0 8px;padding:8px 10px;border:1px solid #3a3a3a;border-radius:9px}
 #filename-fields p{margin:0 0 6px}

@@ -1,4 +1,4 @@
-# Verint Audio a Verosec 2.6.0
+# Verint Audio a Verosec 2.7.0
 
 ## Cargar la extensión en Chrome 120 o posterior
 
@@ -17,11 +17,11 @@
 
 En **Ajustes → Campos del nombre de archivo**, marca los campos que quieres incluir y pulsa **Guardar campos**. De forma predeterminada se usan la hora de inicio y el ANI («Marcado desde»). Si no marcas ninguno o falta uno de los elegidos, el panel pide un nombre. Para DASH, la extensión también puede identificar la fila por la **Fecha/hora** del reproductor si coincide con una sola **Hora de inicio** en la tabla. Pulsar otra fila no cambia los datos de la llamada ya abierta. Los campos elegidos afectan al nombre, no a los metadatos adjuntos.
 
-En **Dev**, VeroSec guarda los metadatos de los nuevos envíos y los muestra en el detalle de la evaluación. **Producción** aún no los guarda.
+En **Dev**, VeroSec guarda los metadatos de los nuevos envíos y los muestra en el detalle de la evaluación. **Producción** aún no los guarda. La extensión añade las horas del clic de extracción, del audio listo y del primer envío cuando el servidor confirma que las admite; con un servidor anterior la subida continúa sin esas marcas.
 
 Para guardar el audio sin enviarlo, pulsa **Descargar MP4** en la llamada activa. El archivo se guarda con la extensión del formato detectado (`.mp4`, `.mp3`, `.wav`, `.aac`, `.ogg`, `.webm`, `.ts`, etc.). También puedes volver a descargar una grabación guardada desde **Mis llamadas**. El límite de 50 MiB se aplica al envío a Verosec, no a la descarga local. La extensión no admite archivos de entrada del disco; para subir un audio que ya tienes, usa la web de VeroSec.
 
-**Mis llamadas** e **Histórico** muestran solo el entorno seleccionado. El histórico compartido se carga al abrir la pestaña y muestra las últimas 50 evaluaciones; las API actuales no ofrecen cursor. Dev muestra la posición y, cuando el servidor la ofrece, la espera estimada. Una estimación vencida no significa que la evaluación haya terminado. Si Producción no confirma una subida, comprueba el histórico antes de repetirla: la extensión no reenvía automáticamente las subidas con resultado incierto.
+**Mis llamadas** e **Histórico** muestran solo el entorno seleccionado. El histórico compartido se carga al abrir la pestaña y muestra las últimas 50 evaluaciones; las API actuales no ofrecen cursor. En Dev, **Hasta el resultado** incluye cola y procesamiento. El detalle separa ese plazo del tiempo de ejecución de la evaluación y muestra las llamadas de referencia cuando el servidor las informa. Una estimación vencida no significa que la evaluación haya terminado. Si Producción no confirma una subida, comprueba el histórico antes de repetirla: la extensión no reenvía automáticamente las subidas con resultado incierto.
 
 El panel detecta audio en las páginas autorizadas de Verint (`*.securitasdirect.local`, `*.securitasdirect.2.local` y `*.vsdpro.local`, por HTTP o HTTPS): DASH, HLS (`.m3u8`, incluidas variantes de audio, segmentos TS, fMP4 y AES-128), audio progresivo (MP4, MP3, WAV, AAC, OGG, WebM), `blob:`, MediaSource, `<audio>`/`<video>` y `srcObject`/MediaStream. Acepta cualquier URL de audio HTTP o HTTPS, con cualquier host, puerto, IP, usuario/contraseña (convertido a Basic) y redirecciones, con cookies de sesión. Chrome pedirá permiso para acceder a cualquier URL porque los CDN pueden estar en otros hosts.
 
@@ -30,6 +30,8 @@ La descarga intenta primero el service worker; si falla por CORS, contenido mixt
 No uses llamadas reales sin autorización para exportarlas y enviarlas. La subida a Dev se verificó con audio sintético; todavía no se ha probado la descarga completa desde una sesión real de Verint.
 
 Si el panel no encuentra la fila automáticamente, pulsa **Seleccionar fila** y haz clic en cualquier celda de la fila correcta en Verint. El panel toma los campos de toda la fila sin cambiar el audio activo. Revisa los metadatos antes de descargar o encolar. Puedes cancelar con **Esc** o **Cancelar selección**.
+
+La descarga conserva los bytes de audio sin convertirlos a mono ni recodificarlos. Cuando DASH, HLS o MediaSource ofrecen pistas en flujos separados, **Descargar pistas originales** guarda un archivo por flujo. La extensión no asigna automáticamente los nombres «cliente» y «empleado» ni encola solo una de esas pistas. La captura en tiempo real es distinta: graba el audio que reproduce la pestaña, no las pistas originales, y pide confirmación. El análisis STT de VeroSec puede convertir el audio a mono aunque la descarga original conserve sus canales.
 
 ## Pruebas
 

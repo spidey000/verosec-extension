@@ -10,7 +10,7 @@ const listener = {addListener() {}};
 const verintUrl = 'https://verint15sd.sp.securitasdirect.local/';
 function worker() {
   const context = vm.createContext({crypto, Blob, TextDecoder, TextEncoder, btoa, atob, queueMicrotask,
-    FormData, AbortController, URL, URLSearchParams, console, verintUrl,
+    FormData, AbortController, AbortSignal, URL, URLSearchParams, console, verintUrl,
     setTimeout() {}, clearTimeout() {}, importScripts() {}, chrome:{
       sidePanel:{setPanelBehavior:async () => {}}, action:{onClicked:listener}, alarms:{create() {},onAlarm:listener},
       runtime:{onMessage:{addListener(fn) { context.onMessage = fn; }},onConnect:listener,onInstalled:listener,onStartup:listener},
@@ -84,6 +84,74 @@ test('la cola Dev envía previous_call y recupera una respuesta perdida sin otro
   assert.equal(result[7],null);
 });
 
+test('la primera subida y el reintento envían las mismas tres marcas, incluso sin fila de Verint', async () => {
+  const context = worker(); extraction(context);
+  const result = await run(context, `
+    let now = Date.parse('2031-02-03T04:05:02Z');
+    Date.now = () => now;
+    const RealDate = Date;
+    Date = class extends RealDate { constructor(...args) { super(...(args.length ? args : [now])); } };
+    getTabState = async () => ({plan:{streamId:activeStream}});
+    requestName = async () => 'synthetic';
+    (async () => {
+      const prepared = handleTab({...selection, extractButtonPressedAt:'2031-02-03T04:05:00.123Z'});
+      await started;
+      now += 321;
+      release(new Blob(['synthetic']));
+      await prepared;
+      const posts = [];
+      const op = saved[0];
+      updateOp = async (_, patch) => Object.assign(op, patch);
+      fetchJson = async (_, path, options) => {
+        if (path === '/api/health') return {ok:true, data:{call_metadata_timestamps:true}};
+        if (path === '/api/evaluations/by-upload-key') return {status:404};
+        const metadata = options.body.get('call_metadata');
+        posts.push(metadata);
+        if (metadata !== JSON.stringify(op.callMetadata)) throw new Error('Metadata not persisted before POST');
+        return posts.length === 1 ? {status:503, data:{}} : {ok:true, data:{id:99}};
+      };
+      resumePolling = () => {};
+      now += 7679;
+      await uploadOperation({...op});
+      now += 20_000;
+      await uploadOperation({...op});
+      return {first:posts[0], second:posts[1], id:op.evaluationId};
+    })();
+  `);
+  assert.equal(result.id, 99);
+  assert.equal(result.first, result.second);
+  assert.deepEqual(JSON.parse(result.first), {
+    extract_button_pressed_at:'2031-02-03T04:05:00.123Z',
+    extraction_finished_at:'2031-02-03T04:05:02.321Z',
+    upload_started_at:'2031-02-03T04:05:10.000Z',
+  });
+});
+
+test('un servidor antiguo recibe sus metadatos habituales aunque se actualice antes del reintento', async () => {
+  const context = worker();
+  const result = await run(context, `
+    (async () => {
+      const op = {uploadKey:'legacy', environment:'dev', state:'prepared', userFilename:'fixture', audioBlob:new Blob(['audio']),
+        callMetadata:{ani:'600000000', extract_button_pressed_at:'2031-02-03T04:05:00Z',extraction_finished_at:'2031-02-03T04:05:02Z'}};
+      const sent = [];
+      let upgraded = false;
+      updateOp = async (_, patch) => Object.assign(op,patch);
+      broadcast = resumePolling = () => {};
+      fetchJson = async (_, path, options) => {
+        if (path === '/api/health') return {ok:true,data:upgraded ? {call_metadata_timestamps:true} : {}};
+        if (path === '/api/evaluations/by-upload-key') return {status:404};
+        sent.push(options.body.get('call_metadata'));
+        return upgraded ? {ok:true,data:{id:123}} : {status:503,data:{}};
+      };
+      await uploadOperation({...op});
+      upgraded = true;
+      await uploadOperation({...op});
+      return sent;
+    })()
+  `);
+  assert.deepEqual(Array.from(result, value => JSON.parse(value)), [{ani:'600000000'}, {ani:'600000000'}]);
+});
+
 test('la cola guarda los metadatos completos y usa solo los campos configurados para el nombre', async () => {
   const context = worker(); extraction(context);
   const fields = await run(context, `
@@ -102,7 +170,9 @@ test('la cola guarda los metadatos completos y usa solo los campos configurados 
     })();
   `);
   assert.equal(fields.userFilename,'Ana___Uno_90002');
-  assert.deepEqual({...fields.callMetadata},
+  const {extraction_finished_at:finished, ...row} = fields.callMetadata;
+  assert.ok(Number.isFinite(Date.parse(finished)));
+  assert.deepEqual(row,
     {audio_start_time:'20/03/2026 01:02:03', ani:'600001000', call_id:'90002', personal_name:'Ana / Uno'});
 });
 
@@ -128,7 +198,8 @@ test('fuera de la tabla confirmada no se reutilizan datos, y un campo ausente ma
 test('cola Dev 100+1, 503 recuperable y Producción por detalle', async () => {
   const context = worker();
   const result = await run(context, `
-    const ops = Array.from({length:102},(_, i) => ({uploadKey:String(i+1),evaluationId:i+1,status:'evaluating',environment:i===101?'production':'dev'}));
+    const ops = Array.from({length:102},(_, i) => ({uploadKey:String(i+1),evaluationId:i+1,status:'evaluating',
+      estimatedReadyAt:Date.parse('2030-01-02T03:04:00Z'),estimateSamples:4,environment:i===101?'production':'dev'}));
     let failed=true, batches=[], production=0, updates=0;
     getOps=async () => ops;
     updateOp=async (key,patch) => Object.assign(ops[Number(key)-1],patch);
@@ -137,16 +208,19 @@ test('cola Dev 100+1, 503 recuperable y Producción por detalle', async () => {
       if (env==='production') { production++; return {ok:true,data:{status:'evaluating'}}; }
       const ids=new URLSearchParams(path.split('?')[1]).getAll('ids'); batches.push(ids.length);
       if (failed) return {ok:false,status:503};
-      return {ok:true,data:{total:101,items:ids.map(id => ({id,status:'evaluating',queue_state:'running',estimate:{ready_at:'2030-01-02T03:04:05Z'}}))}};
+      return {ok:true,data:{total:101,items:ids.map(id => ({id,status:'evaluating',queue_state:'running',
+        estimate:{ready_at:'2030-01-02T03:04:05Z', remaining_seconds:0, sample_count:7}}))}};
     };
     (async () => {
       await pollLoop();
       const unavailable=ops[0].estimateUnavailable, id=ops[0].evaluationId;
+      const cleared = [ops[0].estimatedReadyAt, ops[0].estimateSamples];
       failed=false; await pollLoop();
-      return [batches.join(','), production, unavailable, id, ops[0].estimateUnavailable, ops[0].estimatedReadyAt];
+      return [batches.join(','), production, unavailable, id, ...cleared,
+        ops[0].estimateUnavailable, ops[0].estimatedReadyAt, ops[0].estimateSamples];
     })();
   `);
-  assert.deepEqual(Array.from(result), ['100,1,100,1',2,true,1,false,Date.parse('2030-01-02T03:04:05Z')]);
+  assert.deepEqual(Array.from(result), ['100,1,100,1',2,true,1,null,null,false,Date.parse('2030-01-02T03:04:05Z'),7]);
 });
 
 test('solo avisa una vez tras un resultado de la generación correcta', async () => {
@@ -235,7 +309,7 @@ function playback(context) {
       await playerEvents.get(1);
     };
     const deliver = message => onMessage(message, sender());
-    const action = (type, streamId = 'demo') => panelAction({type,environment:'dev',tabId:1,streamId});
+    const action = (type, streamId = 'demo', fields = {}) => panelAction({type,environment:'dev',tabId:1,streamId,...fields});
   `);
 }
 
@@ -462,7 +536,7 @@ test('detecta HLS, elige la variante de audio y concatena segmentos TS', async (
       const media = ['#EXTM3U', '#EXT-X-TARGETDURATION:2', '#EXT-X-MAP:URI="init.mp4"',
         '#EXTINF:2.0,', 'seg0.m4s', '#EXTINF:1.5,', 'seg1.m4s', '#EXT-X-ENDLIST'].join('\\n');
       return {
-        master: parseHls(master, 'https://cdn.other/hls/master.m3u8').variantUrl,
+        master: parseHls(master, 'https://cdn.other/hls/master.m3u8').variantUrls[0],
         fmp4: (() => { const value = parseHls(media, 'https://cdn.other/hls/list.m3u8'); return [value.initUrl, value.fragmentUrls.length, value.totalSeconds, hlsMimeType(value)]; })(),
       };
     })();
@@ -486,6 +560,81 @@ test('detecta HLS, elige la variante de audio y concatena segmentos TS', async (
     })();
   `);
   assert.deepEqual({...result}, {status:'ready', method:'HLS', fragments:2, seconds:3.5, ext:'.ts', text:'seg0.tsseg1.ts'});
+});
+
+for (const kind of ['DASH','HLS','MediaSource']) {
+  test(`${kind} guarda dos pistas por separado y no encola solo una`, async () => {
+    const context = worker(); playback(context);
+    const result = await run(context, `
+      (async () => {
+        const saved = [];
+        downloadLocal = async (blob, name) => saved.push([name, await blob.text()]);
+        getOps = async () => [];
+        fetchBuffer = async url => new Blob([url.endsWith('list.m3u8') ?
+          '#EXTM3U\\n#EXTINF:1,\\naudio.ts\\n#EXT-X-ENDLIST' : new URL(url).pathname]).arrayBuffer();
+        let id = 'demo';
+        if ('${kind}' === 'DASH') {
+          await event('selection');
+          await event('manifest', {text:mpd.replace('</Period>',
+            mpd.match(/<AdaptationSet.*?<\\/AdaptationSet>/)[0].replace('init.m4s','other-init.m4s').replace('$Number$', 'other-$Number$') + '</Period>')});
+        } else if ('${kind}' === 'HLS') {
+          id = 'hls';
+          const master = 'https://cdn.other/master.m3u8';
+          await media({streamId:id, mediaSequence:1, url:master, kind:'hls',
+            playlistText:'#EXTM3U\\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Uno",URI="one/list.m3u8"\\n' +
+              '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Dos",URI="two/list.m3u8"\\n' +
+              '#EXT-X-STREAM-INF:BANDWIDTH=200,AUDIO="a"\\nvideo.m3u8'});
+          await media({streamId:'child', mediaSequence:2, url:'https://cdn.other/two/list.m3u8', kind:'hls'});
+        } else {
+          id = 'mse';
+          await media({streamId:id, mediaSequence:1, url:'blob:'+verintUrl+'two',
+            kind:'mse', mimeType:'audio/webm', captureId:'cap', trackMimes:['audio/webm','audio/webm']});
+          chrome.tabs.sendMessage = async (_, message) => {
+            deliver({type:'verint-mse-chunk', requestId:message.requestId, index:0, total:1,
+              buffer:btoa('track-' + message.trackIndex)});
+            deliver({type:'verint-media-complete', requestId:message.requestId, total:1});
+          };
+        }
+        let uploadError;
+        try { await action('EXTRACT_ACTIVE',id); } catch (error) { uploadError = error.message; }
+        const {downloads} = await action('DOWNLOAD_ACTIVE',id);
+        return {saved, downloads, uploadError};
+      })();
+    `);
+    assert.match(result.uploadError, /guardar todas por separado/);
+    assert.equal(result.downloads, 2);
+    const expected = {
+      DASH:['/streamer/demo/init.m4s/streamer/demo/1.m4s','/streamer/demo/other-init.m4s/streamer/demo/other-1.m4s'],
+      HLS:['/one/audio.ts','/two/audio.ts'], MediaSource:['track-0','track-1'],
+    }[kind];
+    assert.deepEqual(Array.from(result.saved, row => row[1]), expected);
+    assert.deepEqual(Array.from(result.saved, row => row[0]), ['nombre_manual-pista-1','nombre_manual-pista-2']);
+  });
+}
+
+test('si falta una pista DASH no descarga la primera ni usa un respaldo que pierda la segunda', async () => {
+  const context = worker(); playback(context);
+  const result = await run(context, `
+    (async () => {
+      await event('selection');
+      const extra = '<AdaptationSet contentType="audio"><Representation id="second"><SegmentTemplate duration="1" ' +
+        'initialization="second-init.m4s" media="second-$Number$.m4s"/></Representation></AdaptationSet>';
+      await event('manifest', {text:mpd.replace('</Period>', extra + '</Period>')});
+      await media({streamId:'backup', mediaSequence:1, url:verintUrl + 'fallback.mp3', kind:'progressive'});
+      fetchBuffer = async url => {
+        if (url.includes('second-')) throw new Error('Pista no disponible');
+        return new ArrayBuffer(4);
+      };
+      chrome.tabs.sendMessage = async (_, message) => {
+        deliver({type:'verint-media-error', requestId:message.requestId, message:'Pista no disponible'});
+      };
+      let failure;
+      try { await action('DOWNLOAD_ACTIVE'); } catch (error) { failure = error.message; }
+      return {downloads, failure};
+    })();
+  `);
+  assert.match(result.failure, /Pista no disponible/);
+  assert.equal(result.downloads, 0);
 });
 
 test('captura MediaSource y reconstruye el audio con su extensión', async () => {
@@ -614,7 +763,11 @@ test('un MediaStream sin URL se captura en tiempo real y se guarda como WebM', a
       };
       await media({streamId:'stream-live', mediaSequence:1, url:'', kind:'stream', mimeType:'audio/webm', source:'srcObject'});
       const summary = await getActiveMedia();
-      await action('DOWNLOAD_ACTIVE', 'stream-live');
+      let rejected = false;
+      try { await action('DOWNLOAD_ACTIVE', 'stream-live'); }
+      catch (error) { rejected = /pistas originales/.test(error.message); }
+      if (!rejected || started) throw new Error('La captura mezclada se inició sin confirmación.');
+      await action('DOWNLOAD_ACTIVE', 'stream-live', {allowMixedCapture:true});
       return {status:summary.mediaStatus, method:summary.active.method, streamIdUsed, started,
         stoppedKey:Boolean(stoppedKey), ext:downloadArgs.extension, text:await downloadArgs.blob.text()};
     })();

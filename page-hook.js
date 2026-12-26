@@ -109,19 +109,19 @@
     return {mimeType: MIME_BY_EXTENSION[audioExtension(parsed)] || clean || 'application/octet-stream'};
   }
 
-  function reportAudio({url = '', streamId: explicitStreamId = '', kind = 'progressive', mimeType = '', playlistText = '', source = '', captureId = '', authorization = '', duration = null}) {
+  function reportAudio({url = '', streamId: explicitStreamId = '', kind = 'progressive', mimeType = '', playlistText = '', source = '', captureId = '', authorization = '', duration = null, trackMimes}) {
     const identity = captureId ? `capture:${captureId}` : (url || `stream:${explicitStreamId}`);
     if (!identity || identity === 'stream:') return;
     const effectiveAuthorization = authorization || mediaAuthorization.get(identity) || '';
     if (authorization) mediaAuthorization.set(identity, authorization);
-    const signature = [url, kind, mimeType, source, captureId, effectiveAuthorization, playlistText].join('\u0000');
+    const signature = [url, kind, mimeType, source, captureId, effectiveAuthorization, playlistText, trackMimes?.join(',')].join('\u0000');
     if (reportedMedia.get(identity) === signature) return;
     reportedMedia.set(identity, signature);
     const parsed = url ? parseUrl(url) : null;
     const streamId = explicitStreamId || (parsed ? identifyStream(parsed) : '') || mediaStreamId(url || captureId || identity);
     send({
       type: 'verint-media', url, streamId, mediaSequence: ++mediaSequence, kind, mimeType, playlistText,
-      source, captureId, authorization: effectiveAuthorization,
+      source, captureId, authorization: effectiveAuthorization, trackMimes,
       duration: Number.isFinite(duration) ? duration : null,
     });
   }
@@ -374,21 +374,16 @@
     return entry;
   }
 
-  function mseBuffer(entry) {
-    if (!entry?.buffers?.length) return null;
-    return entry.buffers.find(buffer => /^audio\//i.test(buffer.mime)) || entry.buffers[0];
-  }
-
   function mseMime(entry) {
-    return mseBuffer(entry)?.mime || entry?.mimeType || 'audio/mp4';
+    return entry?.mimeType || entry?.buffers[0]?.mime || 'audio/mp4';
   }
 
-  function reportMse(entry) {
+  function reportMse(entry, duration, authorization = '') {
     if (!entry) return;
     const mime = mseMime(entry);
     reportAudio({
-      url: entry.url || `mse:${entry.id}`, authorization: '', kind: 'mse', mimeType: mime,
-      source: 'mse', captureId: entry.id,
+      url: entry.url || `mse:${entry.id}`, authorization, kind: 'mse', mimeType: mime,
+      source: 'mse', captureId: entry.id, duration, trackMimes:entry.buffers.map(buffer => buffer.mime),
     });
   }
 
@@ -467,8 +462,9 @@
   async function capturedBuffer(entry) {
     if (!entry) return {buffer: null, mimeType: ''};
     if (entry.kind === 'mse') {
-      const selected = mseBuffer(entry);
-      if (!selected || !selected.chunks.length) return {buffer: null, mimeType: mseMime(entry)};
+      if (entry.buffers.length > 1) throw new Error('MediaSource contiene varias pistas; deben descargarse por separado.');
+      const selected = entry.buffers[0];
+      if (!selected?.chunks.length) return {buffer: null, mimeType: mseMime(entry)};
       return {buffer: await new Blob(selected.chunks).arrayBuffer(), mimeType: selected.mime || mseMime(entry)};
     }
     if (entry.kind === 'blob' && entry.blob) {
@@ -536,7 +532,7 @@
       const known = capturesByUrl.get(parsed.href) || ensureUrlCapture(parsed.href, dataMime);
       if (known.kind === 'mse') {
         const entry = captures.get(known.id);
-        reportAudio({url: parsed.href, authorization: '', kind: 'mse', mimeType: mseMime(entry), source: 'mse', captureId: known.id, duration});
+        reportMse(entry, duration);
       } else {
         reportAudio({url: parsed.href, authorization: '', kind: 'blob', mimeType: known.mimeType || dataMime, source: 'blob', captureId: known.id, duration});
       }
@@ -622,7 +618,7 @@
       if (!known) known = ensureUrlCapture(request.url, mime);
       const entry = captures.get(known.id);
       if (known.kind === 'mse') {
-        reportAudio({url: request.url, authorization, kind: 'mse', mimeType: mseMime(entry), source: 'mse', captureId: known.id});
+        reportMse(entry, null, authorization);
       } else {
         reportAudio({url: request.url, authorization, kind: 'blob', mimeType: mime || known.mimeType || entry?.mimeType || '', source: 'blob', captureId: known.id});
       }
@@ -825,8 +821,8 @@
     catch { port.postMessage(message); }
   }
 
-  function postOrderError(requestId, message) {
-    send({type: 'verint-media-error', requestId, message: message || 'No se pudo obtener el audio.'});
+  function postOrderError(requestId, message, originalTracks = false) {
+    send({type: 'verint-media-error', requestId, message: message || 'No se pudo obtener el audio.', originalTracks});
   }
 
   async function handleFetchMediaOrder(order) {
@@ -856,20 +852,24 @@
     if (!entry) { postOrderError(order.requestId, 'La captura ya no está disponible.'); return; }
     try {
       if (entry.kind === 'mse') {
-        const selected = mseBuffer(entry);
+        if (entry.buffers.length > 1 && (order.trackCount !== entry.buffers.length || !Number.isInteger(order.trackIndex))) {
+          postOrderError(order.requestId, 'Las pistas MediaSource cambiaron; vuelve a iniciar la descarga para conservarlas todas.', true);
+          return;
+        }
+        const selected = entry.buffers[order.trackIndex ?? 0];
         if (!selected || !selected.chunks.length) {
           postOrderError(order.requestId, 'La captura MediaSource no contiene datos.');
           return;
         }
         const chunks = selected.chunks.map(chunk => chunk.slice(0));
         chunks.forEach((buffer, index) => postChunk('verint-mse-chunk', order.requestId, index, chunks.length, selected.mime || mseMime(entry), buffer));
+        send({type: 'verint-media-complete', requestId: order.requestId, total:chunks.length});
       } else {
         const captured = await capturedBuffer(entry);
         if (!captured.buffer) { postOrderError(order.requestId, 'La captura no contiene datos.'); return; }
         postChunk('verint-mse-chunk', order.requestId, 0, 1, captured.mimeType || entry.mimeType || '', captured.buffer);
+        send({type: 'verint-media-complete', requestId: order.requestId, total:1});
       }
-      const sent = entry.kind === 'mse' ? (mseBuffer(entry)?.chunks.length || 0) : 1;
-      send({type: 'verint-media-complete', requestId: order.requestId, total: sent});
     } catch (error) {
       postOrderError(order.requestId, error.message);
     }
