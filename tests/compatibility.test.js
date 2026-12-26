@@ -14,8 +14,9 @@ function worker() {
       sidePanel:{setPanelBehavior:async () => {}}, action:{onClicked:listener}, alarms:{create() {},onAlarm:listener},
       runtime:{onMessage:{addListener(fn) { context.onMessage = fn; }},onConnect:listener,onInstalled:listener,onStartup:listener},
       downloads:{onChanged:listener}, tabs:{onRemoved:listener,onUpdated:listener,onActivated:listener},
+      storage:{local:{get:async () => ({})}},
     }});
-  vm.runInContext(`${read('environments.js')}\n${read('background.js').replace(/\nprocessUploads\(\);\nresumePolling\(\);\s*$/, '')}\n`, context);
+  vm.runInContext(`${read('environments.js')}\n${read('call-metadata.js')}\n${read('background.js').replace(/\nprocessUploads\(\);\nresumePolling\(\);\s*$/, '')}\n`, context);
   return context;
 }
 const run = (context, code) => vm.runInContext(code, context);
@@ -27,7 +28,7 @@ function extraction(context) {
     const audio = new Promise(resolve => { release = resolve; });
     selectedEnvironment = async () => target;
     chrome.tabs.query = async () => [{id:activeTab,url:verintUrl}];
-    getTabState = async () => ({plan:{streamId:activeStream}, metadata:{callDate:'20260320-010203',phone:'600001000'}});
+    getTabState = async () => ({plan:{streamId:activeStream}, metadata:{audio_start_time:'20/03/2026 01:02:03',ani:'600001000'}});
     getOps = async () => saved;
     insertOperation = async op => { saved.push(op); return null; };
     sendProgress = broadcast = () => {};
@@ -62,7 +63,8 @@ test('la descarga local no guarda una operación ni sube audio', async () => {
 test('la cola Dev envía previous_call y recupera una respuesta perdida sin otro POST', async () => {
   const context = worker();
   const result = await run(context, `
-    let op={uploadKey:'k',environment:'dev',previousCall:true,userFilename:'synthetic',audioBlob:new Blob(['audio']),state:'prepared'};
+    let op={uploadKey:'k',environment:'dev',previousCall:true,userFilename:'synthetic',audioBlob:new Blob(['audio']),state:'prepared',
+      callMetadata:{personal_name:'Operadora',duration:'00:05'}};
     let posts=0, checks=0, body, key;
     updateOp = async (_, patch) => Object.assign(op,patch);
     broadcast = resumePolling = () => {};
@@ -73,10 +75,53 @@ test('la cola Dev envía previous_call y recupera una respuesta perdida sin otro
     };
     (async () => {
       await uploadOperation({...op}); await uploadOperation({...op});
-      return [posts, checks, key, op.evaluationId, body.get('previous_call'), body.get('file').name, body.has('recording')];
+      return [posts, checks, key, op.evaluationId, body.get('previous_call'), body.get('file').name, body.get('call_metadata'), op.callMetadata];
     })();
   `);
-  assert.deepEqual(Array.from(result), [1,1,'k',42,'true','synthetic.mp4',false]);
+  assert.deepEqual(Array.from(result).slice(0,6), [1,1,'k',42,'true','synthetic.mp4']);
+  assert.deepEqual(JSON.parse(result[6]), {personal_name:'Operadora',duration:'00:05'});
+  assert.equal(result[7],null);
+});
+
+test('la cola guarda los metadatos completos y usa solo los campos configurados para el nombre', async () => {
+  const context = worker(); extraction(context);
+  const fields = await run(context, `
+    let currentFields = {audio_start_time:'20/03/2026 01:02:03', ani:'600001000', call_id:'90002', personal_name:'Ana / Uno'};
+    const sourceFields = currentFields;
+    chrome.storage.local.get = async () => ({filenameFields:['personal_name','call_id']});
+    getTabState = async () => ({plan:{streamId:activeStream}, metadata:currentFields});
+    (async () => {
+      const operation = handleTab(selection);
+      await started;
+      currentFields = {...sourceFields,call_id:'99999'};
+      chrome.storage.local.get = async () => ({filenameFields:['ani']});
+      release(new Blob(['synthetic']));
+      await operation;
+      return saved[0];
+    })();
+  `);
+  assert.equal(fields.userFilename,'Ana___Uno_90002');
+  assert.deepEqual({...fields.callMetadata},
+    {audio_start_time:'20/03/2026 01:02:03', ani:'600001000', call_id:'90002', personal_name:'Ana / Uno'});
+});
+
+test('fuera de la tabla confirmada no se reutilizan datos, y un campo ausente mantiene el nombre manual', async () => {
+  const context = worker(); playback(context);
+  const get = () => run(context,'getActiveMedia()');
+  await run(context, `event('selection')`);
+  await run(context, `event('manifest')`);
+  await run(context, `event('metadata',{fields:{audio_start_time:'02/01/2030 03:04:05',ani:'600001001',personal_name:'Ana',authorization:'ignored'}})`);
+  assert.equal((await get()).active.suggestedName,'20300102-030405_600001001');
+  assert.deepEqual({...((await get()).callMetadata)}, {audio_start_time:'02/01/2030 03:04:05',ani:'600001001',personal_name:'Ana'});
+  await run(context, `chrome.storage.local.get = async () => ({filenameFields:['personal_name','personal_name','authorization']})`);
+  assert.equal((await get()).active.suggestedName,'Ana');
+  await run(context, `chrome.storage.local.get = async () => ({filenameFields:['recorder']})`);
+  assert.equal((await get()).active.suggestedName,'');
+  await run(context, `chrome.storage.local.get = async () => ({filenameFields:[]})`);
+  assert.equal((await get()).active.suggestedName,'');
+  await run(context, `event('selection',{selectionSequence:2})`);
+  await run(context, `event('metadata',{fields:{personal_name:'Ana'}})`);
+  assert.equal((await get()).callMetadata,null);
 });
 
 test('cola Dev 100+1, 503 recuperable y Producción por detalle', async () => {

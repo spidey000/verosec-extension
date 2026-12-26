@@ -1,8 +1,8 @@
-# Verint Audio a Verosec 2.3.1
+# Verint Audio a Verosec 2.4.0
 
 ## Cargar la extensión en Chrome 120 o posterior
 
-1. Descarga `verosec-extension-2.3.1-chrome.zip` desde [Releases](https://github.com/spidey000/verosec-extension/releases) y descomprímelo.
+1. Descarga `verosec-extension-2.4.0-chrome.zip` desde [Releases](https://github.com/spidey000/verosec-extension/releases) y descomprímelo.
 2. Abre `chrome://extensions` y activa **Modo de desarrollador**.
 3. Pulsa **Cargar descomprimida** y selecciona la carpeta que contiene `manifest.json`.
 4. Recarga Verint y pulsa el icono de la extensión para abrir el panel.
@@ -12,8 +12,10 @@
 1. Abre la llamada en **Verint** y espera a que cargue el reproductor.
 2. Pulsa el icono de la extensión y comprueba que el panel muestra la llamada correcta.
 3. En **Ajustes → Entorno de VeroSec**, elige **Dev** (predeterminado) o **Producción** y pulsa **Guardar entorno**. Los envíos ya preparados conservan su destino.
-4. Si corresponde, marca **Llamada previa** y pulsa **Extraer y encolar llamada**. Si faltan los datos para nombrar la grabación, el panel te pedirá un nombre.
+4. Revisa **Metadatos de la llamada**. Si corresponde, marca **Llamada previa** y pulsa **Extraer y encolar llamada**.
 5. La extensión descarga y une los fragmentos de audio antes de subirlos a VeroSec. Sigue el envío en **En curso** y abre la evaluación desde **Mis llamadas**.
+
+En **Ajustes → Campos del nombre de archivo**, marca los campos que quieres incluir y pulsa **Guardar campos**. De forma predeterminada se usan la hora de inicio y el ANI («Marcado desde»). Si no marcas ninguno o falta uno de los elegidos, el panel pide un nombre. La extensión solo adjunta los datos de la fila que pudo vincular a la reproducción; pulsar otra fila no cambia los datos de la llamada ya abierta. Los campos elegidos afectan al nombre, no a los metadatos adjuntos. Para ver los metadatos en la evaluación, el servidor de VeroSec debe admitirlos.
 
 Para guardar el audio sin enviarlo, pulsa **Descargar MP4** en la llamada activa. También puedes volver a descargar una grabación guardada desde **Mis llamadas**. El límite de 50 MiB se aplica al envío a Verosec, no a la descarga local. La extensión no admite archivos de entrada del disco; para subir un audio que ya tienes, usa la web de VeroSec.
 

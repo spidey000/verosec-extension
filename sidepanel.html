@@ -6,6 +6,7 @@
   <title>Verosec</title>
   <link rel="stylesheet" href="sidepanel.css">
   <script defer src="environments.js"></script>
+  <script defer src="call-metadata.js"></script>
   <script defer src="sidepanel.js"></script>
 </head>
 <body>
@@ -27,12 +28,25 @@
         <button class="secondary" type="submit" disabled>Guardar entorno</button>
         <p id="environment-origin" class="small muted"></p>
         <p class="small muted">El cambio solo afecta a los nuevos envíos. Los ya preparados conservan su destino.</p>
-        <p id="settings-status" role="status"></p>
       </form>
+      <form id="filename-form">
+        <fieldset id="filename-fields" disabled>
+          <legend>Campos del nombre de archivo</legend>
+          <p class="small muted">Se usan en el orden de esta lista. Si falta un campo elegido o no eliges ninguno, se pide un nombre.</p>
+          <div id="filename-options"></div>
+        </fieldset>
+        <button class="secondary" type="submit" disabled>Guardar campos</button>
+      </form>
+      <p id="settings-status" class="status-line" role="status"></p>
     </details>
     <section class="card">
       <p class="label">Llamada actual en Verint</p>
       <p id="active-text" class="small muted">Buscando el reproductor…</p>
+      <details id="call-metadata" hidden>
+        <summary>Metadatos de la llamada</summary>
+        <dl id="call-metadata-fields" class="metadata-list"></dl>
+      </details>
+      <p id="unmatched-call" class="small muted" hidden>No se pudo vincular una fila de la tabla a esta reproducción.</p>
       <label class="toggle"><span>Llamada previa</span><input id="previous-call" type="checkbox" disabled></label>
       <div class="call-actions">
         <button id="extract-btn" class="primary" type="button" disabled>Extraer y encolar llamada</button>

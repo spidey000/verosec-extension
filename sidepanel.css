@@ -10,3 +10,11 @@
 .eval-card-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
 .badge-withdrawn{background:#292929;color:#d4d4d4}
 .estimate{margin:6px 0 0}
+#filename-form{margin-top:14px}
+#filename-fields{margin:0 0 8px;padding:8px 10px;border:1px solid #3a3a3a;border-radius:9px}
+#filename-fields p{margin:0 0 6px}
+#filename-options label{display:flex;align-items:baseline;gap:6px;padding:3px 0;font-size:12px}
+#call-metadata{margin:8px 0}
+.metadata-list{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:4px 8px;margin:6px 0;font-size:12px;overflow-wrap:anywhere}
+.metadata-list dt{color:#a8a8a8}
+.metadata-list dd{margin:0}

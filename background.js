@@ -1,4 +1,4 @@
-importScripts('environments.js');
+importScripts('environments.js', 'call-metadata.js');
 const DB_NAME='verosec-extension',STORE='operations',DOWNLOADS='temporary-downloads',MAX_UPLOAD=50*1024*1024;
 const ACTIVE=new Set(['uploaded','transcribing','transcribed','evaluating','queued','pending']);
 const busyTabs=new Set(), panels=new Set(), playerEvents=new Map();
@@ -64,7 +64,7 @@ function insertOperation(op) {
   });
 }
 function stripOp(op) {
-  const {audioBlob, ...rest} = op;
+  const {audioBlob, callMetadata, ...rest} = op;
   return {...rest, canDownload:Boolean(audioBlob || (op.evaluationId && op.state !== 'withdrawn')),
     canRetry:op.state === 'error' && !op.evaluationId && !op.uncertain && Boolean(audioBlob)};
 }
@@ -143,10 +143,10 @@ function parseDash(xml, manifestUrl, authorization) {
   if (!streamId) throw unsupported();
   return {manifestUrl, authorization, streamId, initUrl, fragmentUrls, totalSeconds};
 }
-function normalizePhone(v){const t=String(v??'').replace(/^(?:tel|sip):/i,''),d=t.replace(/\D/g,'');return d.length>=9&&d.length<=15?d:'';}function formatCallDate(v){let date;if(typeof v==='number'||/^\d{10,13}$/.test(String(v))){const n=Number(v);date=new Date(String(n).length===10?n*1000:n);}else{date=new Date(v);}if(!Number.isFinite(date.getTime()))return'';try{const p=Object.fromEntries(new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/Madrid',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).formatToParts(date).filter(x=>x.type!=='literal').map(x=>[x.type,x.value]));return`${p.year}${p.month}${p.day}-${p.hour}${p.minute}${p.second}`;}catch{return'';}}
-function extractMetadata(text){let root;try{root=JSON.parse(text);}catch{return{};}if(typeof root==='string'){try{root=JSON.parse(root);}catch{}}const phones=[],dates=[];function visit(v,key){if(v==null)return;if(Array.isArray(v)){v.forEach(x=>visit(x,key));return;}if(typeof v==='object'){Object.entries(v).forEach(([k,c])=>visit(c,k));return;}const lower=key.toLowerCase(),phone=normalizePhone(v);if(phone&&/(customer|remote|phone|telefono|mobile|msisdn|ani|cli|caller|address|from|source|origin|calling|dnis|destination|\bto\b)/i.test(lower)){let score=50;if(/customer|remote/.test(lower))score=100;else if(/phone|telefono|mobile|msisdn/.test(lower))score=90;else if(/ani|cli|caller|from|source|origin|calling/.test(lower))score=75;phones.push({value:phone,score});}if(/(start|begin|timestamp|datetime|date|call.*time|interaction.*time)/i.test(lower)&&!/duration|end/.test(lower)){const f=formatCallDate(v);if(f)dates.push({value:f,score:/start|begin/.test(lower)?100:60});}}visit(root,'');phones.sort((a,b)=>b.score-a.score);dates.sort((a,b)=>b.score-a.score);return{phone:phones[0]?.value||'',callDate:dates[0]?.value||''};}
-function sanitizeName(v){return String(v||'').replace(/\.mp4$/i,'').normalize('NFKC').replace(/[<>:"/\\|?*\x00-\x1F]/g,'_').replace(/\s+/g,'_').replace(/^_+|_+$/g,'').slice(0,50);}function automaticName(m){return m?.callDate&&m?.phone?`${m.callDate}_${m.phone}`:'';}
-async function requestName(tabId,plan,m){const suggestion=automaticName(m)||m?.phone||`verint-${plan.streamId.slice(0,20)}`,r=await chrome.scripting.executeScript({target:{tabId},args:[suggestion],func:s=>{const a=prompt('Nombre para Verosec: YYYYMMDD-HHmmss_telefono',s);return a==null?'':a;}});return sanitizeName(r[0]?.result);}
+async function requestName(tabId) {
+  const [result] = await chrome.scripting.executeScript({target:{tabId}, func:() => prompt('Nombre del archivo MP4', 'llamada-verint')});
+  return sanitizeName(result?.result);
+}
 async function tabKey(id){return'tab:'+id;}async function getTabState(id){const k=await tabKey(id);return(await chrome.storage.session.get(k))[k]||null;}async function setTabState(id,s){await chrome.storage.session.set({[await tabKey(id)]:s});}
 function broadcast(message) { chrome.runtime.sendMessage(message).catch(() => {}); }
 function sendProgress({tabId,streamId,environment}, progress) {
@@ -207,7 +207,7 @@ async function assembleAudio(selection, plan, maxBytes = Infinity) {
   return new Blob(parts, {type:'audio/mp4'});
 }
 async function fetchJson(environment,path,options={}){const r=await fetch(ENVIRONMENTS[environment].origin+path,{cache:'no-store',...options}),text=await r.text();let data={};try{data=JSON.parse(text);}catch{}return{ok:r.ok,status:r.status,data};}
-async function confirmUpload(op,data){const patch={evaluationId:data.id,status:data.status||'uploaded',queueState:data.queue_state??null,position:data.position??null,runGeneration:data.run_generation??null,score:data.score??null,errorMessage:data.error_message??null,state:'uploaded',audioBlob:null,updatedAt:Date.now(),lastSyncAt:Date.now()};await updateOp(op.uploadKey,patch);broadcast({type:'STATE_UPDATED'});resumePolling();}
+async function confirmUpload(op,data){const patch={evaluationId:data.id,status:data.status||'uploaded',queueState:data.queue_state??null,position:data.position??null,runGeneration:data.run_generation??null,score:data.score??null,errorMessage:data.error_message??null,state:'uploaded',audioBlob:null,callMetadata:null,updatedAt:Date.now(),lastSyncAt:Date.now()};await updateOp(op.uploadKey,patch);broadcast({type:'STATE_UPDATED'});resumePolling();}
 async function retryLater(op,message){const attempts=(op.attempts||0)+1,delay=Math.min(60000,2000*Math.pow(2,Math.min(attempts,5)));await updateOp(op.uploadKey,{state:'uploading',attempts,nextRetryAt:Date.now()+delay,errorMessage:message,updatedAt:Date.now()});broadcast({type:'STATE_UPDATED'});}
 async function failUpload(op, message, uncertain = false) {
   await updateOp(op.uploadKey, {state:'error', errorMessage:message, uncertain, updatedAt:Date.now()});
@@ -239,6 +239,7 @@ async function uploadOperation(op) {
   body.append('file', op.audioBlob, `${op.userFilename}.mp4`);
   body.append('user_filename', op.userFilename);
   body.append('previous_call', op.previousCall ? 'true' : 'false');
+  if (op.callMetadata) body.append('call_metadata', JSON.stringify(op.callMetadata));
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 120000);
   let response;
@@ -293,8 +294,8 @@ async function handleTab(selection, localOnly = false) {
       const existing = (await getOps()).find(op => op.streamId === streamId && operationEnvironment(op) === environment);
       if (existing) return reportExisting(selection, existing);
     }
-    const baseName = automaticName(metadata) || await requestName(tabId, plan, metadata || {});
-    if (!baseName) throw new Error('Debes indicar la fecha y hora de la llamada y el teléfono del cliente.');
+    const baseName = suggestCallFilename(metadata, await selectedFilenameFields()) || await requestName(tabId);
+    if (!baseName) throw new Error('Indica un nombre para el archivo.');
     await revalidate();
     sendProgress(selection, {stage:'downloading', percent:0, message:'Preparando la descarga del audio.'});
     const audioBlob = await assembleAudio(selection, plan, localOnly ? Infinity : MAX_UPLOAD);
@@ -306,7 +307,8 @@ async function handleTab(selection, localOnly = false) {
     }
     const now = Date.now();
     const duplicate = await insertOperation({uploadKey:crypto.randomUUID(), environment, streamId, userFilename:baseName,
-      previousCall:Boolean(previousCall), createdAt:now, updatedAt:now, state:'prepared', attempts:0, nextRetryAt:0, audioBlob});
+      previousCall:Boolean(previousCall), callMetadata:metadata, createdAt:now, updatedAt:now,
+      state:'prepared', attempts:0, nextRetryAt:0, audioBlob});
     if (duplicate) return reportExisting(selection, duplicate);
     sendProgress(selection, {stage:'done', percent:100, message:'Llamada preparada y añadida a la cola de subida.'});
     broadcast({type:'STATE_UPDATED'});
@@ -324,11 +326,12 @@ async function getActiveMedia() {
   const tab = await activeVerintTab();
   if (!tab) return {active:null, mediaStatus:'outside'};
   const state = await getTabState(tab.id);
-  if (!state?.plan) return {active:null, mediaStatus:state?.mediaStatus ?? 'not-connected'};
-  const {plan, metadata} = state;
-  return {mediaStatus:'ready', active:{
+  const callMetadata = state?.metadata ?? null;
+  if (!state?.plan) return {active:null, mediaStatus:state?.mediaStatus ?? 'not-connected', callMetadata};
+  const {plan} = state;
+  return {mediaStatus:'ready', callMetadata, active:{
     tabId:tab.id, streamId:plan.streamId, fragments:plan.fragmentUrls.length, totalSeconds:plan.totalSeconds,
-    suggestedName:automaticName(metadata), phone:metadata?.phone || '', callDate:metadata?.callDate || '',
+    suggestedName:suggestCallFilename(callMetadata, await selectedFilenameFields()),
   }};
 }
 async function getState(environment) {
@@ -573,8 +576,10 @@ async function recordPlayerEvent(message, {tab:{id:tabId}, documentId}) {
   } else if (type === 'verint-auth' && streamIdFromUrl(url) === streamId && typeof authorization === 'string') {
     if (state.plan) state.plan.authorization = authorization;
     else state.authorization = authorization;
-  } else if (type === 'verint-metadata' && typeof text === 'string') {
-    state.metadata = extractMetadata(text);
+  } else if (type === 'verint-metadata') {
+    const fields = normalizeCallMetadata(message.fields);
+    if (!fields) return;
+    state.metadata = fields;
   } else return;
   await setTabState(tabId, state);
   if (type !== 'verint-auth') broadcast({type:'ACTIVE_UPDATED'});

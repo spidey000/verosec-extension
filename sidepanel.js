@@ -186,8 +186,18 @@ const mediaMessages = {
   'blocked-source':'Audio detectado. Verint no ofrece una dirección HTTPS permitida para descargarlo.',
 };
 
+function callMetadataRows(fields) {
+  return Object.entries(CALL_FIELDS)
+    .filter(([key]) => fields?.[key])
+    .map(([key,label]) => `<dt>${esc(label)}</dt><dd>${esc(fields[key])}</dd>`).join('');
+}
+
 function renderActive() {
   const active = state.active, text = $('active-text'), job = callJobs.get(active?.tabId);
+  const fields = callMetadataRows(state.callMetadata);
+  $('call-metadata').hidden = !fields;
+  $('call-metadata-fields').innerHTML = fields;
+  $('unmatched-call').hidden = !active || Boolean(fields);
   $('extract-btn').disabled = !active || Boolean(job);
   $('download-btn').disabled = !active || Boolean(job);
   $('previous-call').disabled = !active || Boolean(job);
@@ -197,7 +207,7 @@ function renderActive() {
   }
   const seconds = Math.round(active.totalSeconds || 0);
   const duration = seconds ? ` · ${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}` : '';
-  text.textContent = `${active.fragments} fragmentos${duration} · ${active.callDate || 'fecha pendiente'} · ${active.phone || 'teléfono pendiente'} · ${active.suggestedName || 'nombre manual'}`;
+  text.textContent = `${active.fragments} fragmentos${duration} · ${active.suggestedName ? `${active.suggestedName}.mp4` : 'nombre manual'}`;
 }
 
 async function loadHistory() {
@@ -259,6 +269,8 @@ function renderDetail(d) {
   $('detail-title').hidden = false;
   let markup = score != null ? `<div class="score">${esc(score)}<span>/100</span></div>` : '';
   if (exec) markup += `<p class="meta-box">Modelo: ${esc(exec.model || '—')} · Proveedor: ${esc(exec.provider || '—')}${exec.total_seconds != null ? ` · Tiempo total: ${esc(exec.total_seconds)} s` : ''}</p>`;
+  const fields = callMetadataRows(d.call_metadata);
+  if (fields) markup += `<details class="section"><summary>Metadatos de la llamada</summary><dl class="metadata-list">${fields}</dl></details>`;
   if (ev?.campos) markup += `<section class="section"><h3>Evaluación</h3><div>${renderFields(ev)}</div></section>`;
   if (ev?.comentario) markup += `<section class="section"><h3>Comentario</h3><div class="comment">${timestamped(ev.comentario)}</div></section>`;
   if (segs.length) markup += renderSegments(segs);
@@ -533,6 +545,41 @@ async function checkHealth() {
   }
 }
 
+async function initFilenameSettings() {
+  const form = $('filename-form'), options = $('filename-options'), save = form.querySelector('button');
+  let saved = await selectedFilenameFields();
+  const status = $('settings-status');
+  for (const [key,label] of Object.entries(CALL_FIELDS)) {
+    const row = document.createElement('label'), box = document.createElement('input');
+    box.type = 'checkbox';
+    box.name = 'filenameField';
+    box.value = key;
+    box.checked = saved.includes(key);
+    row.append(box, label);
+    options.append(row);
+  }
+  $('filename-fields').disabled = false;
+  const chosen = () => new FormData(form).getAll('filenameField');
+  const updateSave = () => {
+    const fields = chosen();
+    save.disabled = fields.length === saved.length && fields.every((key,index) => key === saved[index]);
+  };
+  form.addEventListener('change', updateSave);
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const fields = chosen();
+    save.disabled = true;
+    try {
+      await chrome.storage.local.set({[FILENAME_FIELDS_KEY]:fields});
+      saved = fields;
+      status.textContent = 'Campos guardados.';
+      refreshState();
+    } catch (error) {
+      status.textContent = error.message;
+    } finally { updateSave(); }
+  });
+}
+
 async function initPanel() {
   environment = await selectedEnvironment();
   API = ENVIRONMENTS[environment].origin;
@@ -564,6 +611,7 @@ async function initPanel() {
     cancelDetailLoad();
     stopEstimates();
   }, {once:true});
+  initFilenameSettings().catch(error => { $('settings-status').textContent = error.message; });
   checkHealth();
   setInterval(checkHealth, 30000);
   if (tab === 'history') loadHistory();

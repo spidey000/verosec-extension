@@ -39,7 +39,7 @@
     if (!url) return null;
     const streamId = identifyStream(url);
     if (isManifest(url)) return {kind:'manifest', url:url.href, streamId, identity:manifestIdentity(url)};
-    if (/\/p-impl\/packages\/playback\/GetMedia$/i.test(url.pathname)) {
+    if (url.origin === location.origin && /\/p-impl\/packages\/playback\/GetMedia$/i.test(url.pathname)) {
       return {kind:'metadata', url:url.href};
     }
     return streamId ? {kind:'stream', url:url.href, streamId} : null;
@@ -50,7 +50,53 @@
     else pendingMessages.push(payload);
   }
 
-  function startRequest(target) {
+  const gridRow = '.verint-results-grid table.x-grid-item[data-recordid]';
+  const dateCell = 'td[data-columnid="audio_start_time"]';
+  const madrid = new Intl.DateTimeFormat('sv-SE', {
+    timeZone:'Europe/Madrid', year:'numeric', month:'2-digit', day:'2-digit',
+    hour:'2-digit', minute:'2-digit', second:'2-digit',
+  });
+
+  function snapshotSelectedRow() {
+    const rows = document.querySelectorAll(`${gridRow}.x-grid-item-selected, ${gridRow}[aria-selected="true"]`);
+    if (rows.length !== 1) return null;
+    const row = rows[0], candidate = {};
+    for (const cell of row.querySelectorAll('td[data-columnid]')) {
+      const key = cell.dataset.columnid;
+      if (!Object.hasOwn(CALL_FIELDS,key)) continue;
+      const label = CALL_FIELDS[key];
+      const icon = cell.querySelector('[tooltip]:not(table,tbody,tr), img[alt]');
+      const hint = icon?.getAttribute('tooltip') || icon?.getAttribute('alt') || '';
+      const affordance = hint === label || (key === 'sri' && hint === 'Datos de interacción');
+      candidate[key] = cell.textContent.trim() || (affordance ? '' : hint);
+    }
+    const fields = normalizeCallMetadata(candidate);
+    const start = callStartKey(fields?.audio_start_time);
+    if (!start) return null;
+    const otherStarts = new Set();
+    for (const other of row.closest('.verint-results-grid').querySelectorAll('table.x-grid-item[data-recordid]')) {
+      if (other !== row) otherStarts.add(callStartKey(other.querySelector(dateCell)?.textContent.trim()));
+    }
+    return {start, fields, otherStarts};
+  }
+
+  function matchPlaybackRow(row, body) {
+    if (!row || typeof body !== 'string' || body.length > 10_000) return null;
+    let startTime;
+    try { startTime = JSON.parse(body)?.startTime; } catch { return null; }
+    if (typeof startTime !== 'string') return null;
+    const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})?$/.exec(startTime);
+    if (!match) return null;
+    const key = time => time.slice(0,19).replace(' ','T').replace(/[-:]/g,'').replace('T','-');
+    // Verint sends an ISO timestamp without a zone; match the displayed time or its Madrid representation.
+    const candidates = match[3] ? [] : [key(startTime)];
+    const instant = new Date(startTime + (match[3] ? '' : 'Z'));
+    if (!Number.isNaN(instant.getTime())) candidates.push(key(madrid.format(instant)));
+    if (!candidates.includes(row.start) || candidates.some(time => row.otherStarts.has(time))) return null;
+    return row.fields;
+  }
+
+  function startRequest(target, body, fetchRequest) {
     if (target.kind === 'manifest') {
       const sameStream = target.identity && target.identity === selection?.identity;
       const metadata = sameStream ? selection.metadata : pendingMetadata.get(target.identity);
@@ -58,13 +104,20 @@
         selectionGroup++;
         pendingMetadata.clear();
       }
-      selection = {...target, selectionSequence:++selectionSequence, metadata, hasManifest:false};
+      selection = {...target, selectionSequence:++selectionSequence, metadata};
       send({type:'verint-selection', url:target.url, streamId:target.streamId, selectionSequence});
+      if (metadata) sendMetadata(metadata);
       return selection;
     }
     if (target.kind === 'metadata') {
+      const row = snapshotSelectedRow();
+      let fields = matchPlaybackRow(row,body);
+      if (row && fetchRequest && body === undefined) {
+        try { fields = fetchRequest.clone().text().then(text => matchPlaybackRow(row,text), () => null); }
+        catch { /* Do not change fetch behavior for a request with an unreadable body. */ }
+      }
       return {
-        ...target, selectionGroup, selectedIdentity:selection?.identity, metadataSequence:++metadataSequence,
+        ...target, fields, selectionGroup, selectedIdentity:selection?.identity, metadataSequence:++metadataSequence,
       };
     }
     return {...target, selectionSequence};
@@ -93,21 +146,22 @@
     return identity;
   }
 
-  function sendMetadata({url, text}) {
-    send({type:'verint-metadata', url, text, streamId:selection.streamId, selectionSequence});
+  function sendMetadata({fields}) {
+    send({type:'verint-metadata', fields, streamId:selection.streamId, selectionSequence});
   }
 
-  function captureMetadata(request, text) {
-    if (request.selectionGroup < selectionGroup - 1) return;
+  async function captureMetadata(request, text) {
+    const fields = await request.fields;
+    if (!fields || request.selectionGroup < selectionGroup - 1) return;
     const identity = metadataIdentity(text);
     if (!identity) return;
-    const metadata = {url:request.url, text, sequence:request.metadataSequence};
+    const metadata = {fields, sequence:request.metadataSequence};
     if (identity === selection?.identity) {
       // A GetMedia that preceded selection may belong to its immediate successor, but not a replay.
       if (request.selectionGroup !== selectionGroup && request.selectedIdentity === identity) return;
       if (selection.metadata?.sequence >= metadata.sequence) return;
       selection.metadata = metadata;
-      if (selection.hasManifest) sendMetadata(metadata);
+      sendMetadata(metadata);
     } else if (request.selectionGroup === selectionGroup) {
       if (pendingMetadata.get(identity)?.sequence >= metadata.sequence) return;
       pendingMetadata.delete(identity);
@@ -140,14 +194,12 @@
     Promise.resolve(body).then(text => {
       if (!text?.trim()) { unreadable(); return; }
       if (request.kind === 'metadata') {
-        captureMetadata(request, text);
+        return captureMetadata(request, text);
       } else if (request === selection) {
         send({
           type:'verint-manifest', url:request.url, authorization, text,
           streamId:request.streamId, selectionSequence,
         });
-        selection.hasManifest = true;
-        if (selection.metadata) sendMetadata(selection.metadata);
       }
     }).catch(unreadable);
   }
@@ -191,7 +243,7 @@
   xhrPrototype.send = function() {
     const target = xhrRequests.get(this);
     if (!target || target.onLoadEnd) return xhrSend.apply(this, arguments);
-    const request = startRequest(target);
+    const request = startRequest(target, arguments[0]);
     const authorization = target.authorization || '';
     target.onLoadEnd = () => {
       if (xhrRequests.get(this) !== target || this.readyState !== XMLHttpRequest.DONE) return;
@@ -219,7 +271,7 @@
         if (init?.headers) authorization = new Headers(init.headers).get('Authorization') ?? authorization;
       } catch {}
     }
-    const request = target && startRequest(target);
+    const request = target && startRequest(target, init?.body, isRequest ? input : null);
     try {
       const response = await originalFetch.apply(this, arguments);
       if (request) capture(request, authorization, response.status, () => response.clone().text());

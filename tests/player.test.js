@@ -6,11 +6,13 @@ const {test} = require('node:test');
 const {setImmediate: flush} = require('node:timers/promises');
 const {runInNewContext} = require('node:vm');
 
-const source = readFileSync(join(__dirname, '../page-hook.js'), 'utf8');
+const source = ['call-metadata.js', 'page-hook.js'].map(file => readFileSync(join(__dirname, '..', file), 'utf8')).join('\n');
 const bridge = readFileSync(join(__dirname, '../bridge.js'), 'utf8');
 const location = new URL('https://player.test/');
 const metadataUrl = '/p-impl/packages/playback/GetMedia';
 const manifestUrl = id => `https://media.test/streamer/${id}/manifest.mpd`;
+const playbackBody = JSON.stringify({startTime:'2030-01-02T03:04:05.123'});
+const tableFields = {audio_start_time:'02/01/2030 03:04:05', personal_name:'Operadora Uno', call_id:'90001'};
 const metadataBody = id => JSON.stringify({mediaInfo:[
   {HttpPath:`http://media.test:8080/streamer/${id}/manifest.mpd`},
   {HttpPath:'https://player.test/ordinary-playback-link'},
@@ -28,6 +30,24 @@ function player(scripts = [source]) {
   const listeners = [];
   let channels = 0;
   let transfers = 0;
+  let selected = [];
+  let allRows = [];
+  const document = {querySelectorAll:() => selected};
+  function showRows(...fields) {
+    allRows = fields.map(values => {
+      const cells = Object.entries(values).map(([columnid,value]) => ({
+        dataset:{columnid}, textContent:typeof value === 'string' ? value : '',
+        querySelector:() => typeof value === 'object' ? {getAttribute: key => value[key]} : null,
+      }));
+      return {
+        closest:() => ({querySelectorAll:() => allRows}),
+        querySelectorAll:() => cells,
+        querySelector:() => cells.find(cell => cell.dataset.columnid === 'audio_start_time'),
+      };
+    });
+    selected = allRows.slice(0,1);
+  }
+  showRows(tableFields);
   const window = {
     fetch(url) {
       const response = deferred();
@@ -73,7 +93,7 @@ function player(scripts = [source]) {
     serializeToString(document) { return document.text; }
   }
   const context = {
-    window, location, XMLHttpRequest:MockXHR, URL, Request, Headers, TextDecoder, Blob, XMLSerializer, MessageChannel,
+    window, document, location, XMLHttpRequest:MockXHR, URL, Request, Headers, TextDecoder, Blob, XMLSerializer, MessageChannel,
     chrome:{runtime:{sendMessage:async message => { messages.push(message); }}},
   };
   if (scripts.length === 1) {
@@ -98,8 +118,10 @@ function player(scripts = [source]) {
       window.postMessage({source:'verint-audio-exporter', type:'ready'}, location.origin);
     },
     connection() { return {channels, transfers}; },
-    request(url) {
-      const result = window.fetch(url);
+    showRows,
+    select(...indexes) { selected = indexes.map(index => allRows[index]); },
+    request(url, init) {
+      const result = window.fetch(url, init ?? (url === metadataUrl ? {body:playbackBody} : undefined));
       const resolve = requests.get(url);
       return {
         result,
@@ -188,8 +210,12 @@ test('a delayed manifest body cannot restore a previous selection', async () => 
 test('GetMedia identifies the current XHR manifest across consecutive requests', async () => {
   const hook = player();
   const xhr = new hook.XHR();
+  hook.showRows({...tableFields, media_type:{tooltip:'Audio'}, contact_actions:{tooltip:'Marcas de contactos'},
+    sri:{tooltip:'Datos de interacción'}, authorization:'ignored'},
+    {audio_start_time:'02/01/2030 03:05:00', personal_name:'Operadora Dos'});
   xhr.open('POST', metadataUrl);
-  xhr.send();
+  xhr.send(playbackBody);
+  hook.select(1);
   xhr.finish(metadataBody('call'));
   await flush();
 
@@ -204,12 +230,43 @@ test('GetMedia identifies the current XHR manifest across consecutive requests',
 
   assert.deepEqual(hook.events(), [
     ['verint-selection', 'call', 1],
+    ['verint-metadata', 'call', 1],
     ['verint-selection', 'call', 2],
-    ['verint-manifest', 'call', 2],
     ['verint-metadata', 'call', 2],
+    ['verint-manifest', 'call', 2],
   ]);
-  assert.equal(hook.messages.at(-1).text, metadataBody('call'));
+  assert.deepEqual({...hook.messages[3].fields}, {...tableFields, media_type:'Audio'});
+  assert.equal('text' in hook.messages[3], false);
 });
+
+test('matching a Request body accepts an explicit UTC timestamp displayed in Madrid', async () => {
+  const hook = player();
+  const request = hook.request(new Request(new URL(metadataUrl,location), {
+    method:'POST', body:JSON.stringify({startTime:'2030-01-02T02:04:05.123Z'}),
+  }));
+  request.finish(metadataBody('call'));
+  await request.result;
+  await flush();
+  hook.request(manifestUrl('call'));
+  assert.deepEqual({...hook.messages.at(-1).fields},tableFields);
+});
+
+for (const scenario of ['no selection','multiple selections','duplicate time','wrong time']) {
+  test(`GetMedia does not attach a table row with ${scenario}`, async () => {
+    const hook = player();
+    const wrongRow = {audio_start_time:'02/01/2030 03:05:05', personal_name:'Operadora Dos'};
+    hook.showRows(tableFields, scenario === 'duplicate time' ? {...tableFields, call_id:'90002'} : wrongRow);
+    if (scenario === 'no selection') hook.select();
+    if (scenario === 'multiple selections') hook.select(0,1);
+    if (scenario === 'wrong time') hook.select(1);
+    const request = hook.request(metadataUrl);
+    request.finish(metadataBody('call'));
+    await request.result;
+    await flush();
+    hook.request(manifestUrl('call'));
+    assert.deepEqual(hook.events(), [['verint-selection','call',1]]);
+  });
+}
 
 test('late GetMedia cannot label a newer call or a later replay', async () => {
   const hook = player();
