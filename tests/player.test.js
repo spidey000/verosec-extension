@@ -661,6 +661,32 @@ test('captura MediaSource con appendBuffer y entrega los fragmentos al backgroun
   assert.ok(hook.messages.some(message => message.type === 'verint-media-complete' && message.requestId === 'cap-req' && message.total === 2));
 });
 
+test('MediaSource devuelve ambos buffers sin mezclarlos y rechaza una orden incompleta', async () => {
+  const hook = player([source, bridge]);
+  await hook.install();
+  hook.run(`(() => {
+    const source = new MediaSource();
+    URL.createObjectURL(source);
+    for (const text of ['primera','segunda']) {
+      const buffer = source.addSourceBuffer('audio/webm; codecs=opus');
+      buffer.appendBuffer(new TextEncoder().encode(text).buffer);
+    }
+  })()`);
+  await flush();
+  const media = hook.messages.filter(message => message.type === 'verint-media').at(-1);
+  assert.deepEqual(Array.from(media.trackMimes), ['audio/webm', 'audio/webm']);
+  const order = {type:'verint-capture-media', captureId:media.captureId};
+  hook.order({...order, requestId:'incomplete', trackCount:1});
+  for (const trackIndex of [0,1]) hook.order({...order, requestId:String(trackIndex), trackCount:2, trackIndex});
+  await flush();
+  const error = hook.messages.find(message => message.requestId === 'incomplete');
+  assert.equal(error.type, 'verint-media-error');
+  assert.equal(error.originalTracks, true);
+  const chunks = hook.messages.filter(message => message.type === 'verint-mse-chunk');
+  assert.deepEqual(chunks.map(chunk => [chunk.requestId, Buffer.from(chunk.buffer,'base64').toString()]),
+    [['0','primera'], ['1','segunda']]);
+});
+
 test('captura un Blob de audio y lo devuelve a petición del background', async () => {
   const hook = player([source, bridge]);
   await hook.install();

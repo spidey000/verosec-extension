@@ -32,14 +32,41 @@ async function api(path, options = {}) {
   return data;
 }
 
-function queueMeta(op) {
-  if (!op) return '';
-  const queueLabel = {queued:'En espera', running:'En ejecución'}[op.queueState] || op.queueState;
-  return `${queueLabel ? `<span>Cola: ${esc(queueLabel)}</span>` : ''}${op.position != null ? `<span>Posición ${esc(op.position)}${op.total != null ? ` de ${esc(op.total)}` : ''}</span>` : ''}${op.lastSyncAt != null ? `<span>Últ. sincronización: ${esc(formatDate(op.lastSyncAt))}</span>` : ''}`;
+function timeMetric(label, value, attrs = '') {
+  return `<div class="time-metric"><span class="time-label">${label}</span><strong${attrs}>${value}</strong></div>`;
 }
-function estimateLine(op) {
-  if (!op || !ENVIRONMENTS[environment].queue || op.state === 'withdrawn' || !ACTIVE.has(op.status)) return '';
-  return `<p class="estimate small muted" data-estimate="${esc(op.estimateUnavailable ? 'unavailable' : op.estimatedReadyAt)}"></p>`;
+function durationClock(seconds) {
+  const hours = Math.floor(seconds / 3600);
+  const minutes = String(Math.floor(seconds / 60) % 60).padStart(2, '0');
+  return `${hours ? `${hours}:` : ''}${minutes}:${String(seconds % 60).padStart(2, '0')}`;
+}
+function queueTiming(op, detail = false) {
+  if (!op || (op.uploadKey && !op.evaluationId) || !ENVIRONMENTS[environment].queue || !ACTIVE.has(op.status) || op.state === 'withdrawn') return '';
+  const {estimatedReadyAt, estimateSamples, estimateUnavailable, position, total, queueState} = op;
+  const stage = {queued:'En cola', running:'En ejecución'}[queueState];
+  const known = !estimateUnavailable && Number.isFinite(estimatedReadyAt);
+  const label = 'Hasta el resultado';
+  const positionMetric = !estimateUnavailable && position != null ?
+    timeMetric('Posición en cola', `${esc(position)}${total != null ? ` / ${esc(total)}` : ''}`) : '';
+  const eta = known ? timeMetric(label, '', ` role="timer" data-deadline="${estimatedReadyAt}"`) :
+    timeMetric(label, estimateUnavailable ? 'Cola no disponible' : 'Sin estimación');
+  const note = detail && known ? `<p class="timing-note">Incluye cola y procesamiento${Number.isInteger(estimateSamples) && estimateSamples > 0 ?
+    ` · ${estimateSamples} ${estimateSamples === 1 ? 'llamada de referencia' : 'llamadas de referencia'}` : ''}</p>` : '';
+  return `<div class="queue-timing">${stage && !estimateUnavailable ? `<span class="queue-stage ${queueState}">${stage}</span>` : ''}${positionMetric}${eta}</div>${note}`;
+}
+function executionTiming(execution, status) {
+  if (!execution) return '';
+  const {total_seconds:total, elapsed_seconds:elapsed, expected_seconds:expected} = execution;
+  const started = Date.parse(execution.started_at);
+  const running = status === 'evaluating' && ['running', 'active'].includes(execution.status);
+  const actual = running ? elapsed : total;
+  const label = running ? 'Evaluación transcurrida' : 'Tiempo de evaluación';
+  const measured = running && Number.isFinite(started) ? timeMetric(label, '', ` role="timer" data-started="${started}"`) :
+    Number.isFinite(actual) && actual >= 0 ? timeMetric(label, durationClock(Math.floor(actual))) : '';
+  if (!measured) return '';
+  const reference = Number.isFinite(expected) && expected > 0 ?
+    timeMetric('Evaluación esperada', `≈ ${durationClock(Math.ceil(expected))}`) : '';
+  return `<div class="queue-timing">${measured}${reference}</div>`;
 }
 function stopEstimates() {
   clearInterval(estimateTimer);
@@ -52,22 +79,18 @@ function updateEstimates() {
   }
   const visible = view === 'detail' ? $('detail-state') : $('eval-list'), now = Date.now();
   let counting = false;
-  for (const line of visible.querySelectorAll('[data-estimate]')) {
-    const value = line.dataset.estimate;
-    let text = 'Sin estimación';
-    if (value === 'unavailable') text = 'Espera estimada no disponible';
-    else if (value && Number.isFinite(Number(value))) {
-      const remaining = Math.ceil((Number(value) - now) / 1000);
-      if (remaining <= 0) text = 'Estimación superada';
-      else {
-        const hours = Math.floor(remaining / 3600);
-        const minutes = String(Math.floor(remaining / 60) % 60).padStart(2, '0');
-        const seconds = String(remaining % 60).padStart(2, '0');
-        text = `Espera estimada: ${hours ? `${hours}:` : ''}${minutes}:${seconds}`;
-        counting = true;
-      }
+  for (const timer of visible.querySelectorAll('[data-deadline], [data-started]')) {
+    let text;
+    if (timer.dataset.started !== undefined) {
+      text = durationClock(Math.max(0, Math.floor((now - Number(timer.dataset.started)) / 1000)));
+      counting = true;
+    } else {
+      const remaining = Math.ceil((Number(timer.dataset.deadline) - now) / 1000);
+      timer.classList.toggle('overdue', remaining <= 0);
+      text = remaining > 0 ? `≈ ${durationClock(remaining)}` : 'Estimación superada';
+      counting ||= remaining > 0;
     }
-    if (line.textContent !== text) line.textContent = text;
+    if (timer.textContent !== text) timer.textContent = text;
   }
   if (counting && estimateTimer === null) estimateTimer = setInterval(updateEstimates, 1000);
   else if (!counting) stopEstimates();
@@ -85,8 +108,8 @@ function opCard(op) {
   const actions = (op.canRetry ? operationButton(op, 'retry', 'Reintentar subida') : '') + (op.canDownload ? operationButton(op, 'download', 'Descargar MP4') : '');
   return `<article class="eval-card">
     ${op.evaluationId ? `<button type="button" class="eval-open" data-eval-id="${esc(op.evaluationId)}">${heading}</button>` : heading}
-    <div class="eval-meta">${statusBadge(status)}${op.score != null ? `<strong>${esc(op.score)}/100</strong>` : ''}${op.evaluationId ? `<span>#${esc(op.evaluationId)}</span>` : ''}<span>${esc(formatDate(op.createdAt))}</span>${queueMeta(op)}${op.deepseekAttempt ? `<span>Intento ${esc(op.deepseekAttempt)} de ${esc(op.deepseekMaxAttempts || 3)}</span>` : ''}</div>
-    ${op.uploadKey ? estimateLine(op) : ''}${op.errorMessage ? `<p class="error-text">${esc(op.errorMessage)}</p>` : ''}
+    <div class="eval-meta">${statusBadge(status)}${op.score != null ? `<strong>${esc(op.score)}/100</strong>` : ''}${op.evaluationId ? `<span>#${esc(op.evaluationId)}</span>` : ''}<span>${esc(formatDate(op.createdAt))}</span>${op.deepseekAttempt ? `<span>Intento ${esc(op.deepseekAttempt)} de ${esc(op.deepseekMaxAttempts || 3)}</span>` : ''}</div>
+    ${op.uploadKey ? queueTiming(op) : ''}${op.errorMessage ? `<p class="error-text">${esc(op.errorMessage)}</p>` : ''}
     ${actions ? `<div class="eval-card-actions">${actions}</div>` : ''}
   </article>`;
 }
@@ -122,6 +145,7 @@ function showStatus(id, text = '', error = false) {
 async function startDownload(type, fields) {
   const result = await panelMessage(type, fields);
   if (!result?.ok) throw new Error('Chrome no aceptó la descarga.');
+  return result;
 }
 
 $('eval-list').addEventListener('click', async event => {
@@ -189,6 +213,7 @@ const mediaMessages = {
   loading:'Leyendo manifiesto…',
   unreadable:'No se pudo leer la respuesta de audio.',
   unsupported:'Formato de audio no compatible.',
+  'original-tracks-unavailable':'No se pueden obtener todas las pistas originales de este manifiesto.',
 };
 
 function callMetadataRows(fields) {
@@ -209,7 +234,9 @@ function renderActive() {
   pick.textContent = picking ? 'Cancelar selección' : 'Seleccionar fila';
   $('unmatched-call').hidden = pick.hidden || picking;
   if (picking && !changingRowPick) showStatus('row-pick-status', 'Haz clic en cualquier celda de la fila en Verint. Pulsa Esc para cancelar.');
-  $('extract-btn').disabled = !active || Boolean(job) || picking || changingRowPick;
+  const multipleTracks = active?.originalTrackFiles > 1;
+  $('extract-btn').disabled = !active || multipleTracks || Boolean(job) || picking || changingRowPick;
+  $('download-btn').textContent = multipleTracks ? 'Descargar pistas originales' : active?.mixedCapture ? 'Capturar audio de la pestaña' : 'Descargar MP4';
   $('download-btn').disabled = !active || Boolean(job) || picking || changingRowPick;
   $('previous-call').disabled = !active || Boolean(job);
   if (!active) {
@@ -220,6 +247,10 @@ function renderActive() {
   const duration = seconds ? ` · ${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}` : '';
   const method = active.method ? `Método: ${active.method} · ` : '';
   const extension = active.extension || '.mp4';
+  if (multipleTracks) {
+    text.textContent = `${method}${active.originalTrackFiles} archivos originales · descarga local${duration}`;
+    return;
+  }
   text.textContent = `${method}${active.fragments} fragmentos${duration} · ${active.suggestedName ? `${active.suggestedName}${extension}` : 'nombre manual'}`;
 }
 
@@ -245,9 +276,9 @@ function renderDetailState(op = detailOperation() ?? detailQueue) {
   const d = detailData;
   if (!d) return;
   const active = ACTIVE.has(d.status);
-  const markup = `<div class="eval-meta">${statusBadge(d.status)}<span>#${esc(d.id)}</span><span>${esc(formatDate(d.created_at))}</span>${queueMeta(op)}</div>
-    ${active ? `<p class="muted small">${d.deepseek_retry_state === 'attributing' ? 'Separando turnos…' : 'La evaluación está en curso. El panel se actualizará automáticamente.'}</p>` : ''}
-    ${active ? estimateLine(op) : ''}
+  const markup = `<div class="eval-meta">${statusBadge(d.status)}<span>#${esc(d.id)}</span><span>${esc(formatDate(d.created_at))}</span>${active && d.deepseek_retry_state === 'attributing' ? '<span>Separando turnos…</span>' : ''}</div>
+    ${active ? queueTiming(op ?? (d.queue && queueSnapshot(d.status, d.queue)), true) : ''}
+    ${executionTiming(d.execution, d.status)}
     ${d.status === 'error' ? `<p class="status-line error">${esc(d.error_message || 'La evaluación terminó con error.')}</p>` : ''}`;
   if (markup !== detailStateMarkup) {
     $('detail-state').innerHTML = markup;
@@ -281,7 +312,7 @@ function renderDetail(d) {
   $('detail-title').textContent = d.user_filename || d.original_filename || `Evaluación ${d.id}`;
   $('detail-title').hidden = false;
   let markup = score != null ? `<div class="score">${esc(score)}<span>/100</span></div>` : '';
-  if (exec) markup += `<p class="meta-box">Modelo: ${esc(exec.model || '—')} · Proveedor: ${esc(exec.provider || '—')}${exec.total_seconds != null ? ` · Tiempo total: ${esc(exec.total_seconds)} s` : ''}</p>`;
+  if (exec) markup += `<p class="meta-box">Modelo: ${esc(exec.model || '—')} · Proveedor: ${esc(exec.provider || '—')}</p>`;
   const fields = callMetadataRows(d.call_metadata);
   if (fields) markup += `<details class="section"><summary>Metadatos de la llamada</summary><dl class="metadata-list">${fields}</dl></details>`;
   if (ev?.campos) markup += `<section class="section"><h3>Evaluación</h3><div>${renderFields(ev)}</div></section>`;
@@ -340,9 +371,9 @@ function cancelDetailLoad() {
 }
 
 function queueSnapshot(status, item, total) {
-  const queueState = item?.queue_state;
-  const deadline = ['queued', 'running'].includes(queueState) ? Date.parse(item.estimate?.ready_at) : NaN;
-  return {status, queueState, position:item?.position, total:item ? total : null, lastSyncAt:Date.now(), estimatedReadyAt:Number.isFinite(deadline) ? deadline : null};
+  const deadline = Date.parse(item?.estimate?.ready_at);
+  return {status, queueState:item?.queue_state, position:item?.position, total,
+    estimatedReadyAt:Number.isFinite(deadline) ? deadline : null, estimateSamples:item?.estimate?.sample_count};
 }
 
 async function loadHistoricalQueue(d, controller) {
@@ -350,18 +381,15 @@ async function loadHistoricalQueue(d, controller) {
     detailQueue = null;
     return;
   }
-  if (d.estimate?.ready_at) {
-    detailQueue = queueSnapshot(d.status, d, d.total);
-    return;
-  }
+  detailQueue = d.queue ? queueSnapshot(d.status, d.queue) : null;
   try {
     const data = await api(`/api/evaluations/queue?ids=${encodeURIComponent(d.id)}`, {signal:controller.signal});
     if (detailRequest !== controller) return;
     if (!Array.isArray(data.items)) throw new Error('Respuesta de cola no válida.');
     const item = data.items.find(entry => String(entry.id) === detailId);
-    detailQueue = queueSnapshot(d.status, item, data.total);
+    if (item) detailQueue = queueSnapshot(d.status, item, data.total);
   } catch {
-    if (detailRequest === controller) detailQueue = {...detailQueue, status:d.status, estimatedReadyAt:null, estimateUnavailable:true};
+    if (detailRequest === controller && !detailQueue) detailQueue = {status:d.status, estimateUnavailable:true};
   }
 }
 
@@ -506,6 +534,11 @@ async function runCallAction(download) {
   const active = state.active;
   if (!active || callJobs.has(active.tabId)) return;
   const {tabId, streamId} = active, fields = {tabId, streamId};
+  if (!download) fields.extractButtonPressedAt = new Date().toISOString();
+  if (active.mixedCapture) {
+    if (!confirm('Solo se puede capturar el audio que reproduce la pestaña. Puede estar mezclado y no conservar las pistas originales. ¿Continuar?')) return;
+    fields.allowMixedCapture = true;
+  }
   const previousCall = !download && $('previous-call').checked;
   const statusId = download ? 'download-status' : 'upload-status';
   const job = {tabId, streamId, environment, selection, statusId};
@@ -514,12 +547,14 @@ async function runCallAction(download) {
   $('progress-wrap').hidden = false;
   showStatus(statusId, download ? 'Preparando descarga…' : 'Iniciando extracción…');
   try {
-    if (download) await startDownload('DOWNLOAD_ACTIVE', fields);
+    let downloads = 0;
+    if (download) ({downloads} = await startDownload('DOWNLOAD_ACTIVE', fields));
     else await panelMessage('EXTRACT_ACTIVE', {...fields, previousCall});
     const methodNote = job.method ? ` Método: ${job.method}.` : '';
     const fallbackNote = job.fallback ? ' Respaldo activado.' : '';
     if (isSelectedJob(job) && (download || !job.completed)) {
-      showStatus(statusId, download ? `Descarga iniciada en Chrome.${methodNote}${fallbackNote}` :
+      const downloadText = downloads > 1 ? `Descargas iniciadas en Chrome: ${downloads} archivos originales.` : 'Descarga iniciada en Chrome.';
+      showStatus(statusId, download ? `${downloadText}${methodNote}${fallbackNote}` :
         `Llamada preparada y añadida a la cola de subida.${methodNote}${fallbackNote}`);
     }
   } catch (error) {
