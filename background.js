@@ -631,6 +631,35 @@ async function confirmedCall(tabId, streamId) {
   return state;
 }
 
+function activeRowPick(state) {
+  return state?.plan && !state.metadata && state.rowPick?.expires > Date.now() ? state.rowPick : null;
+}
+
+function stopRowPick(tabId, state) {
+  const requestId = state.rowPick?.id;
+  if (!requestId) return;
+  delete state.rowPick;
+  chrome.tabs.sendMessage(tabId, {type:'verint-stop-row-pick', requestId}).catch(() => {});
+}
+
+async function changeRowPick(message) {
+  const {tabId, streamId} = message;
+  const state = await confirmedCall(tabId, streamId);
+  if (message.type === 'CANCEL_ROW_PICK') {
+    if (state.rowPick?.id !== message.requestId) return;
+    stopRowPick(tabId, state);
+  } else {
+    if (state.metadata || busyTabs.has(tabId)) throw new Error('La selección manual no está disponible para esta llamada.');
+    if (activeRowPick(state)) return;
+    const rowPick = {id:crypto.randomUUID(), expires:Date.now() + 60_000};
+    const response = await chrome.tabs.sendMessage(tabId, {type:'verint-start-row-pick', requestId:rowPick.id, expires:rowPick.expires}).catch(() => null);
+    if (!response?.ok) throw new Error('No se pudo activar la selección. Recarga Verint y vuelve a abrir la llamada.');
+    state.rowPick = rowPick;
+  }
+  await setTabState(tabId, state);
+  broadcast({type:'ACTIVE_UPDATED'});
+}
+
 async function handleTab(selection, localOnly = false) {
   const {tabId, streamId, environment, previousCall} = selection;
   if (busyTabs.has(tabId)) throw new Error('Ya se está preparando esta pestaña.');
@@ -638,6 +667,7 @@ async function handleTab(selection, localOnly = false) {
   try {
     if (environment !== await selectedEnvironment()) throw new Error('El entorno cambió. Confirma de nuevo.');
     const initial = await confirmedCall(tabId, streamId);
+    if (activeRowPick(initial)) throw new Error('Selecciona una fila o cancela la selección antes de extraer.');
     const {plan, metadata, frameId} = initial;
     const targetSelection = {...selection, frameId};
     const revalidate = async () => {
@@ -714,7 +744,7 @@ async function getActiveMedia() {
   const {plan} = state;
   const fragmentCount = Array.isArray(plan.fragmentUrls) ? plan.fragmentUrls.length : 0;
   const fragments = plan.kind === 'stream' ? 1 : fragmentCount || (plan.initUrl || plan.kind === 'hls' ? 1 : 0);
-  return {mediaStatus:'ready', callMetadata, active:{
+  return {mediaStatus:'ready', callMetadata, rowPick:activeRowPick(state)?.id, active:{
     tabId:tab.id, streamId:plan.streamId, fragments, totalSeconds:plan.totalSeconds ?? null,
     method:plan.method || plan.kind || 'audio',
     extension:extensionForMime(plan.mimeType || ''),
@@ -888,6 +918,8 @@ async function panelAction(message) {
   if (message.type === 'GET_STATE') return getState(environment);
   if (message.type === 'EXTRACT_ACTIVE' || message.type === 'DOWNLOAD_ACTIVE') {
     await handleTab(message, message.type === 'DOWNLOAD_ACTIVE');
+  } else if (message.type === 'START_ROW_PICK' || message.type === 'CANCEL_ROW_PICK') {
+    await serializePlayerEvent(message.tabId, () => changeRowPick(message));
   } else if (message.type === 'DOWNLOAD_OPERATION') {
     const op = await getOp(message.uploadKey);
     if (!op || operationEnvironment(op) !== environment) throw new Error('No se encontró la operación.');
@@ -979,7 +1011,10 @@ function buildMediaPlan(message, authorization, streamId) {
 async function recordMediaEvent(message, {tabId, documentId, frameId}, state) {
   const {streamId, mediaSequence, authorization, url} = message;
   if (typeof streamId !== 'string' || !streamId || !Number.isSafeInteger(mediaSequence) || mediaSequence < 1) return;
-  if (state?.documentId && state.documentId !== documentId) state = null;
+  if (state?.documentId && state.documentId !== documentId) {
+    stopRowPick(tabId, state);
+    state = null;
+  }
   if (state?.documentId === documentId && state.mediaSequence >= mediaSequence) return;
   const existingAuthorization = (state?.plan?.manifestUrl === url && state.plan.authorization) || state?.authorization || '';
   const plan = buildMediaPlan(message, authorization || existingAuthorization, streamId);
@@ -1007,6 +1042,7 @@ async function recordMediaEvent(message, {tabId, documentId, frameId}, state) {
       return;
     }
   }
+  if (state) stopRowPick(tabId, state);
   if (!plan) {
     if (dashFlow && state.plan) return;
     const next = {...(state?.documentId === documentId ? state : {}), documentId, frameId, mediaSequence, mediaStatus:'unsupported'};
@@ -1022,7 +1058,11 @@ async function recordMediaEvent(message, {tabId, documentId, frameId}, state) {
     documentId, frameId, mediaSequence,
     selectionSequence: state?.documentId === documentId && Number.isSafeInteger(state.selectionSequence) ? state.selectionSequence : 0,
     streamId, mediaStatus:'ready', plan};
-  if (metadata) next.metadata = metadata; else delete next.metadata;
+  if (metadata) next.metadata = metadata;
+  else {
+    delete next.metadata;
+    delete next.manualMetadata;
+  }
   delete next.authorization;
   delete next.fallbackPlan;
   await setTabState(tabId, next);
@@ -1036,6 +1076,20 @@ async function recordPlayerEvent(message, {tab:{id:tabId}, documentId, frameId})
       await setTabState(tabId, {mediaStatus:'waiting'});
       broadcast({type:'ACTIVE_UPDATED'});
     }
+    return;
+  }
+  if (type === 'verint-row-picked') {
+    if (!message.requestId || activeRowPick(state)?.id !== message.requestId ||
+        (await activeVerintTab())?.id !== tabId) return;
+    const fields = normalizeCallMetadata(message.fields);
+    if (!fields && !message.cancelled) return;
+    stopRowPick(tabId, state);
+    if (fields) {
+      state.metadata = fields;
+      state.manualMetadata = true;
+    }
+    await setTabState(tabId, state);
+    broadcast({type:'ACTIVE_UPDATED'});
     return;
   }
   if (type === 'verint-media-ended') {
@@ -1057,12 +1111,14 @@ async function recordPlayerEvent(message, {tab:{id:tabId}, documentId, frameId})
     const carry = sameCall ? previousPlan : null;
     const next = {documentId, frameId, selectionSequence, streamId, mediaStatus:streamId ? 'loading' : 'unsupported'};
     if (carry) next.fallbackPlan = carry;
+    if (state) stopRowPick(tabId, state);
     await setTabState(tabId, next);
     broadcast({type:'ACTIVE_UPDATED'});
     return;
   }
   if (!streamId || state?.documentId !== documentId || state.selectionSequence !== selectionSequence || state.streamId !== streamId) return;
   if (type === 'verint-manifest-error' && message.reason === 'unreadable') {
+    stopRowPick(tabId, state);
     delete state.plan;
     delete state.authorization;
     if (!promoteFallback(state)) state.mediaStatus = 'unreadable';
@@ -1085,20 +1141,23 @@ async function recordPlayerEvent(message, {tab:{id:tabId}, documentId, frameId})
     if (state.plan) state.plan.authorization = authorization;
     else state.authorization = authorization;
   } else if (type === 'verint-metadata') {
+    if (state.manualMetadata) return;
     const fields = normalizeCallMetadata(message.fields);
     if (!fields) return;
+    stopRowPick(tabId, state);
     state.metadata = fields;
   } else return;
   await setTabState(tabId, state);
   if (type !== 'verint-auth') broadcast({type:'ACTIVE_UPDATED'});
 }
 function serializePlayerEvent(tabId, callback) {
-  const next = (playerEvents.get(tabId) || Promise.resolve()).then(callback).catch(error =>
-    console.warn('No se pudo leer el reproductor:', error.message));
+  const operation = (playerEvents.get(tabId) || Promise.resolve()).then(callback);
+  const next = operation.catch(error => console.warn('No se pudo leer el reproductor:', error.message));
   playerEvents.set(tabId, next);
   next.then(() => { if (playerEvents.get(tabId) === next) playerEvents.delete(tabId); });
+  return operation;
 }
-const PLAYER_MESSAGES = new Set(['verint-ready','verint-selection','verint-manifest','verint-manifest-error','verint-auth','verint-metadata','verint-media','verint-media-ended']);
+const PLAYER_MESSAGES = new Set(['verint-ready','verint-selection','verint-manifest','verint-manifest-error','verint-auth','verint-metadata','verint-media','verint-media-ended','verint-row-picked']);
 
 chrome.runtime.onMessage.addListener((message,sender,sendResponse) => {
   if (!message || message.target === 'offscreen') return;

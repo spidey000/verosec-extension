@@ -2,9 +2,9 @@
   const allowedTypes = new Set([
     'verint-selection', 'verint-manifest', 'verint-manifest-error', 'verint-auth', 'verint-metadata',
     'verint-media', 'verint-media-ended', 'verint-media-chunk', 'verint-media-complete',
-    'verint-media-error', 'verint-mse-chunk',
+    'verint-media-error', 'verint-mse-chunk', 'verint-row-picked',
   ]);
-  const orderTypes = new Set(['verint-fetch-media', 'verint-capture-media']);
+  const orderTypes = new Set(['verint-fetch-media', 'verint-capture-media', 'verint-start-row-pick', 'verint-stop-row-pick']);
   const chunkSize = 384 * 1024;
   const pendingOrders = [];
   let port = null;
@@ -38,8 +38,14 @@
     chrome.runtime.sendMessage(data).catch(() => {});
   }
 
-  chrome.runtime.onMessage?.addListener((message, sender) => {
+  chrome.runtime.onMessage?.addListener((message, sender, sendResponse) => {
     if (!message || !orderTypes.has(message.type) || sender?.id !== chrome.runtime.id) return;
+    if (message.type.endsWith('row-pick')) {
+      if (!port) return;
+      port.postMessage({type:message.type.slice(7), requestId:message.requestId, expires:message.expires});
+      if (message.type === 'verint-start-row-pick') sendResponse({ok:true});
+      return;
+    }
     const order = message.type === 'verint-fetch-media'
       ? {source: 'verint-audio-bridge', type: 'fetch-media', requestId: message.requestId,
           urls: Array.isArray(message.urls) ? message.urls : [], headers: message.headers || {}}

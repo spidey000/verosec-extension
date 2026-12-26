@@ -1,4 +1,4 @@
-# Verint Audio a Verosec 2.5.0
+# Verint Audio a Verosec 2.6.0
 
 ## Cargar la extensión en Chrome 120 o posterior
 
@@ -15,7 +15,7 @@
 4. Revisa **Metadatos de la llamada**. Si corresponde, marca **Llamada previa** y pulsa **Extraer y encolar llamada**.
 5. La extensión descarga y une el audio antes de subirlo a VeroSec. El panel indica el **método de extracción** y avisa cuando se usa un respaldo. Sigue el envío en **En curso** y abre la evaluación desde **Mis llamadas**.
 
-En **Ajustes → Campos del nombre de archivo**, marca los campos que quieres incluir y pulsa **Guardar campos**. De forma predeterminada se usan la hora de inicio y el ANI («Marcado desde»). Si no marcas ninguno o falta uno de los elegidos, el panel pide un nombre. La extensión solo adjunta los datos de la fila que pudo vincular a la reproducción; pulsar otra fila no cambia los datos de la llamada ya abierta. Los campos elegidos afectan al nombre, no a los metadatos adjuntos.
+En **Ajustes → Campos del nombre de archivo**, marca los campos que quieres incluir y pulsa **Guardar campos**. De forma predeterminada se usan la hora de inicio y el ANI («Marcado desde»). Si no marcas ninguno o falta uno de los elegidos, el panel pide un nombre. Para DASH, la extensión también puede identificar la fila por la **Fecha/hora** del reproductor si coincide con una sola **Hora de inicio** en la tabla. Pulsar otra fila no cambia los datos de la llamada ya abierta. Los campos elegidos afectan al nombre, no a los metadatos adjuntos.
 
 En **Dev**, VeroSec guarda los metadatos de los nuevos envíos y los muestra en el detalle de la evaluación. **Producción** aún no los guarda.
 
@@ -28,6 +28,8 @@ El panel detecta audio en las páginas autorizadas de Verint (`*.securitasdirect
 La descarga intenta primero el service worker; si falla por CORS, contenido mixto o cookies, usa el contexto de la página y, si tampoco puede, las respuestas ya capturadas del reproductor. Para `blob:`/MediaSource se concatenan los fragmentos añadidos al SourceBuffer y puede ser necesario reproducir la llamada para completarlos. Para `srcObject`/MediaStream o cuando no hay URL descargable, se captura el audio de la pestaña en tiempo real como WebM; pulsa **Detener captura** o espera al final de la reproducción. Si no se conecta con el reproductor, recarga Verint y vuelve a abrir la llamada.
 
 No uses llamadas reales sin autorización para exportarlas y enviarlas. La subida a Dev se verificó con audio sintético; todavía no se ha probado la descarga completa desde una sesión real de Verint.
+
+Si el panel no encuentra la fila automáticamente, pulsa **Seleccionar fila** y haz clic en cualquier celda de la fila correcta en Verint. El panel toma los campos de toda la fila sin cambiar el audio activo. Revisa los metadatos antes de descargar o encolar. Puedes cancelar con **Esc** o **Cancelar selección**.
 
 ## Pruebas
 

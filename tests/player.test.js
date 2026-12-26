@@ -37,8 +37,15 @@ function player(scripts = [source]) {
   let selected = [];
   let allRows = [];
   let objectUrlSequence = 0;
+  let headers = [], notifyMutations;
   const document = {
-    querySelectorAll: selector => selector === 'audio, video' ? [] : selected,
+    documentElement: {},
+    querySelectorAll(selector) {
+      if (selector === 'audio, video') return [];
+      if (selector === 'div[id^="RegularPlayerHeader-"][role="presentation"]') return headers;
+      if (selector === '.verint-results-grid table.x-grid-item[data-recordid]') return allRows;
+      return selected;
+    },
     addEventListener(type, handler) {
       if (!docListeners.has(type)) docListeners.set(type, []);
       docListeners.get(type).push(handler);
@@ -148,6 +155,10 @@ function player(scripts = [source]) {
     constructor(id = 'stream-1') { this.id = id; }
   }
   const context = {
+    MutationObserver: class {
+      constructor(callback) { notifyMutations = () => callback([{addedNodes:[]}]); }
+      observe() {}
+    },
     window, document, location, XMLHttpRequest:MockXHR, URL:ContextURL, Request, Headers, TextDecoder, TextEncoder,
     Blob, XMLSerializer, MessageChannel, MediaSource:FakeMediaSource, SourceBuffer:FakeSourceBuffer,
     MediaStream:FakeMediaStream, queueMicrotask, btoa, atob,
@@ -181,6 +192,18 @@ function player(scripts = [source]) {
     connection() { return {channels, transfers}; },
     showRows,
     select(...indexes) { selected = indexes.map(index => allRows[index]); },
+    showHeaders(...values) {
+      headers = values.map(({label, aria, visible = true, id}) => ({
+        id: `RegularPlayerHeader-${id}`,
+        getClientRects: () => visible ? [{}] : [],
+        querySelector: () => aria ? {getAttribute: () => `Datos de interacción. start time ${aria}.`} : null,
+        querySelectorAll: () => label ? [{
+          textContent:'Fecha/hora:',
+          nextElementSibling:{textContent:label, matches: selector => selector === 'label.widget_header_normal'},
+        }] : [],
+      }));
+      notifyMutations();
+    },
     request(url, init) {
       const key = url instanceof Request ? url.url : String(url);
       const result = window.fetch(url, init ?? (url === metadataUrl ? {body:playbackBody} : undefined));
@@ -202,7 +225,14 @@ function player(scripts = [source]) {
       entry.reject(new Error(message));
     },
     order(message) {
-      for (const listener of runtimeListeners) listener(message, {id:'test-extension'});
+      for (const listener of runtimeListeners) listener(message, {id:'test-extension'}, () => {});
+    },
+    clickRow(index, isTrusted = true) {
+      let stopped = false;
+      const event = {type:'click', isTrusted, target:{closest: () => allRows[index]},
+        preventDefault() {}, stopImmediatePropagation() { stopped = true; }};
+      for (const handler of docListeners.get('click') || []) handler(event);
+      return stopped;
     },
     fireMediaEvent(element, type = 'play') {
       for (const handler of docListeners.get(type) || []) handler({target: element, type});
@@ -285,6 +315,79 @@ test('a delayed manifest body cannot restore a previous selection', async () => 
     ['verint-manifest', 'new', 2],
   ]);
   assert.equal(hook.messages.at(-1).text, 'current manifest');
+});
+
+const firstHeaderRow = {audio_start_time:'26/12/2026 19:12:32', call_id:'first'};
+const secondHeaderRow = {audio_start_time:'26/12/2026 19:42:58', call_id:'second'};
+const headerMetadata = hook => hook.messages.filter(message => message.type === 'verint-metadata');
+
+async function loadHeaderManifest(hook, id) {
+  const request = hook.request(manifestUrl(id));
+  request.finish('<MPD/>');
+  await request.result;
+  await flush();
+}
+
+test('la fecha del encabezado identifica la fila reproducida aunque esté seleccionada otra', async () => {
+  const hook = player([source, bridge]);
+  await hook.install();
+  hook.showRows(firstHeaderRow, secondHeaderRow);
+  hook.showHeaders({id:1928, label:secondHeaderRow.audio_start_time});
+  await loadHeaderManifest(hook, 'second');
+
+  hook.select(1);
+  hook.select(0);
+  hook.showHeaders({id:1928, label:secondHeaderRow.audio_start_time});
+  await flush();
+  assert.deepEqual(headerMetadata(hook).map(({streamId, fields}) => [streamId, fields.call_id]), [['second', 'second']]);
+});
+
+test('una nueva llamada espera que el encabezado cambie y admite la fecha accesible', async () => {
+  const hook = player();
+  hook.showRows(firstHeaderRow, secondHeaderRow);
+  hook.showHeaders({id:1219, label:firstHeaderRow.audio_start_time});
+  await loadHeaderManifest(hook, 'first');
+  await loadHeaderManifest(hook, 'second');
+  assert.deepEqual(headerMetadata(hook).map(message => message.fields.call_id), ['first']);
+
+  hook.showHeaders({id:1219, label:firstHeaderRow.audio_start_time, visible:false},
+    {id:1928, aria:secondHeaderRow.audio_start_time});
+  assert.deepEqual(headerMetadata(hook).map(({streamId, fields}) => [streamId, fields.call_id]),
+    [['first', 'first'], ['second', 'second']]);
+});
+
+for (const scenario of ['sin fecha', 'sin fila', 'fecha duplicada', 'encabezados visibles', 'fechas contradictorias']) {
+  test(`el encabezado no adjunta metadatos: ${scenario}`, async () => {
+    const hook = player();
+    const date = firstHeaderRow.audio_start_time;
+    hook.showRows(...(scenario === 'sin fila' ? [secondHeaderRow] :
+      scenario === 'fecha duplicada' ? [firstHeaderRow, {...firstHeaderRow, call_id:'duplicate'}] :
+        [firstHeaderRow, secondHeaderRow]));
+    const header = {id:1928, label:date};
+    if (scenario === 'sin fecha') hook.showHeaders({id:1928});
+    else if (scenario === 'encabezados visibles') hook.showHeaders(header, {id:1219, label:secondHeaderRow.audio_start_time});
+    else if (scenario === 'fechas contradictorias') hook.showHeaders({...header, aria:secondHeaderRow.audio_start_time});
+    else hook.showHeaders(header);
+    await loadHeaderManifest(hook, 'call');
+    assert.deepEqual(hook.events(), [['verint-selection', 'call', 1], ['verint-manifest', 'call', 1]]);
+  });
+}
+
+test('la selección manual captura todos los campos de la fila pulsada una sola vez', async () => {
+  const hook = player([source, bridge]);
+  await hook.install();
+  const chosen = {...secondHeaderRow, ani:'600000002', personal_name:'Operadora Dos'};
+  hook.showRows(firstHeaderRow, chosen);
+  hook.order({type:'verint-start-row-pick', requestId:'pick', expires:Date.now() + 10_000});
+  await flush();
+  assert.equal(hook.clickRow(0, false), false);
+  assert.equal(hook.clickRow(1), true);
+  assert.equal(hook.clickRow(0), false);
+  await flush();
+  const replies = hook.messages.filter(message => message.type === 'verint-row-picked');
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].requestId, 'pick');
+  assert.deepEqual({...replies[0].fields}, chosen);
 });
 
 test('GetMedia identifies the current XHR manifest across consecutive requests', async () => {

@@ -25,7 +25,7 @@
   const sourceBufferEntries = new WeakMap();
   const mediaSourceEntries = new WeakMap();
   const mediaElementSources = new WeakMap();
-  let port, selection;
+  let port, selection, rowPick;
   let selectionSequence = 0, selectionGroup = 0, metadataSequence = 0, mediaSequence = 0;
   let mediaGeneration = 0, captureSequence = 0;
 
@@ -159,7 +159,23 @@
   function snapshotSelectedRow() {
     const rows = document.querySelectorAll(`${gridRow}.x-grid-item-selected, ${gridRow}[aria-selected="true"]`);
     if (rows.length !== 1) return null;
-    const row = rows[0], candidate = {};
+    const row = rows[0];
+    const fields = readRowFields(row);
+    const start = callStartKey(fields?.audio_start_time);
+    if (!start) return null;
+    const otherStarts = new Set();
+    for (const other of row.closest('.verint-results-grid').querySelectorAll('table.x-grid-item[data-recordid]')) {
+      if (other !== row) otherStarts.add(rowStart(other));
+    }
+    return {start, fields, otherStarts};
+  }
+
+  function rowStart(row) {
+    return callStartKey(row.querySelector(dateCell)?.textContent.replace(/\s+/g, ' ').trim());
+  }
+
+  function readRowFields(row) {
+    const candidate = {};
     for (const cell of row.querySelectorAll('td[data-columnid]')) {
       const key = cell.dataset.columnid;
       if (!Object.hasOwn(CALL_FIELDS, key)) continue;
@@ -169,14 +185,59 @@
       const affordance = hint === label || (key === 'sri' && hint === 'Datos de interacción');
       candidate[key] = cell.textContent.trim() || (affordance ? '' : hint);
     }
-    const fields = normalizeCallMetadata(candidate);
-    const start = callStartKey(fields?.audio_start_time);
-    if (!start) return null;
-    const otherStarts = new Set();
-    for (const other of row.closest('.verint-results-grid').querySelectorAll('table.x-grid-item[data-recordid]')) {
-      if (other !== row) otherStarts.add(callStartKey(other.querySelector(dateCell)?.textContent.trim()));
+    return normalizeCallMetadata(candidate);
+  }
+
+  function playerHeaderStart() {
+    let start = '';
+    for (const header of document.querySelectorAll('div[id^="RegularPlayerHeader-"][role="presentation"]')) {
+      if (!header.getClientRects().length) continue;
+      const info = header.querySelector('.verint-playbackinfo-image[aria-label]');
+      const aria = info?.getAttribute('aria-label');
+      const fromInfo = callStartKey(/\bstart time\s+(\d{2}\/\d{2}\/\d{4}\s+\d{2}:\d{2}:\d{2})(?:\.|$)/i
+        .exec(aria)?.[1]?.replace(/\s+/g, ' '));
+      let fromLabel = '';
+      for (const label of header.querySelectorAll('label.widget_header_bold')) {
+        const value = label.nextElementSibling;
+        if (label.textContent.trim() !== 'Fecha/hora:' || !value?.matches('label.widget_header_normal')) continue;
+        fromLabel = callStartKey(value.textContent.replace(/\s+/g, ' ').trim());
+        break;
+      }
+      if (!fromInfo && !fromLabel) continue;
+      if (start || (fromInfo && fromLabel && fromInfo !== fromLabel)) return '';
+      start = fromInfo || fromLabel;
     }
-    return {start, fields, otherStarts};
+    return start;
+  }
+
+  function matchHeaderRow() {
+    if (!selection?.manifestReady || selection.metadata) return;
+    const start = playerHeaderStart();
+    if (!start || start === selection.previousHeaderStart ||
+        (selection.headerStart && selection.headerStart !== start)) return;
+    selection.headerStart = start;
+    let matched;
+    for (const row of document.querySelectorAll(gridRow)) {
+      if (rowStart(row) !== start) continue;
+      if (matched) return;
+      matched = row;
+    }
+    if (!matched) return;
+    selection.metadata = {fields: readRowFields(matched)};
+    sendMetadata(selection.metadata);
+  }
+
+  function pickRow(event) {
+    if (!rowPick || !event.isTrusted) return;
+    if (rowPick.expires <= Date.now()) { rowPick = null; return; }
+    const cancelled = event.type === 'keydown' && event.key === 'Escape';
+    const row = event.type === 'click' && event.target.closest?.(gridRow);
+    const fields = row ? readRowFields(row) : null;
+    if (!cancelled && !fields) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    send({type:'verint-row-picked', requestId:rowPick.requestId, fields, cancelled});
+    rowPick = null;
   }
 
   function matchPlaybackRow(row, body) {
@@ -206,7 +267,10 @@
         reportedMedia.clear();
         mediaGeneration++;
       }
-      selection = {...target, selectionSequence: ++selectionSequence, metadata};
+      const previousHeaderStart = sameStream ? selection.previousHeaderStart :
+        callStartKey(selection?.metadata?.fields.audio_start_time) || selection?.headerStart || selection?.previousHeaderStart;
+      const headerStart = sameStream ? selection.headerStart : '';
+      selection = {...target, selectionSequence: ++selectionSequence, metadata, previousHeaderStart, headerStart};
       send({type: 'verint-selection', url: target.url, streamId: target.streamId, selectionSequence});
       if (metadata) sendMetadata(metadata);
       return selection;
@@ -504,6 +568,8 @@
   }
 
   if (typeof document.addEventListener === 'function') {
+    document.addEventListener('click', pickRow, true);
+    document.addEventListener('keydown', pickRow, true);
     for (const type of ['play', 'playing', 'loadedmetadata', 'loadstart', 'canplay', 'ended']) {
       document.addEventListener(type, onMediaEvent, true);
     }
@@ -511,6 +577,7 @@
   if (typeof MutationObserver === 'function') {
     try {
       const observer = new MutationObserver(records => {
+        matchHeaderRow();
         for (const record of records) {
           for (const node of record.addedNodes || []) {
             if (!node) continue;
@@ -520,7 +587,9 @@
         }
       });
       const observe = () => {
-        if (document.documentElement) observer.observe(document.documentElement, {childList: true, subtree: true});
+        if (document.documentElement) observer.observe(document.documentElement, {
+          childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['aria-label'],
+        });
         scanMedia(document);
       };
       if (document.documentElement) observe();
@@ -607,6 +676,8 @@
           type: 'verint-manifest', url: request.url, authorization, text,
           streamId: request.streamId, selectionSequence,
         });
+        request.manifestReady = true;
+        matchHeaderRow();
       }
     }).catch(unreadable);
   }
@@ -808,6 +879,8 @@
     if (!data || typeof data !== 'object') return;
     if (data.type === 'fetch-media') return handleFetchMediaOrder(data);
     if (data.type === 'capture-media') return handleCaptureMediaOrder(data);
+    if (data.type === 'start-row-pick') rowPick = data;
+    if (data.type === 'stop-row-pick' && rowPick?.requestId === data.requestId) rowPick = null;
   }
 
   const ready = () => window.postMessage({source: 'verint-audio-exporter', type: 'ready'}, location.origin);
