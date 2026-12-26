@@ -6,11 +6,19 @@
 2. Pulsa **Cargar descomprimida** y selecciona la raíz de este repositorio, donde está `manifest.json`.
 3. Pulsa el icono de Verosec para abrir el panel.
 
-En **Ajustes → Entorno de VeroSec**, elige **Dev** (predeterminado) o **Producción** y pulsa **Guardar entorno**. Cada operación conserva el destino que tenía al confirmarla. **Mis llamadas** e **Histórico** muestran solo el entorno seleccionado. El histórico es compartido y muestra las últimas 50 evaluaciones.
+## Enviar el audio de una llamada
 
-Dev admite posición en cola y recuperación por clave de idempotencia. Producción consulta el detalle de cada evaluación; si no confirma una subida, revisa el histórico antes de repetirla. La extensión no reenvía automáticamente una subida de Producción con resultado incierto.
+1. Abre la llamada en **Verint** y espera a que cargue el reproductor.
+2. Pulsa el icono de la extensión y comprueba que el panel muestra la llamada correcta.
+3. En **Ajustes → Entorno de VeroSec**, elige **Dev** (predeterminado) o **Producción** y pulsa **Guardar entorno**. Los envíos ya preparados conservan su destino.
+4. Si corresponde, marca **Llamada previa** y pulsa **Extraer y encolar llamada**. Si faltan los datos para nombrar la grabación, el panel te pedirá un nombre.
+5. La extensión descarga y une los fragmentos de audio antes de subirlos a VeroSec. Sigue el envío en **En curso** y abre la evaluación desde **Mis llamadas**.
 
-No usar con llamadas reales hasta confirmar la autorización para exportar y enviar las grabaciones. El panel verifica la llamada activa antes de extraerla; si no puede asociar los metadatos, solicita un nombre manual.
+La extensión no admite archivos del disco. Para subir un audio que ya tienes, usa la web de VeroSec.
+
+**Mis llamadas** e **Histórico** muestran solo el entorno seleccionado. El histórico es compartido y muestra las últimas 50 evaluaciones. Dev muestra la posición en cola. Si Producción no confirma una subida, comprueba el histórico antes de repetirla: la extensión no reenvía automáticamente las subidas con resultado incierto.
+
+No uses llamadas reales sin autorización para exportarlas y enviarlas. La subida a Dev se verificó con audio sintético; todavía no se ha probado la descarga completa desde una sesión real de Verint.
 
 ## Mejoras recomendadas
 
