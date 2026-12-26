@@ -1,7 +1,7 @@
 importScripts('environments.js', 'call-metadata.js');
 const DB_NAME='verosec-extension',STORE='operations',DOWNLOADS='temporary-downloads',MAX_UPLOAD=50*1024*1024;
 const ACTIVE=new Set(['uploaded','transcribing','transcribed','evaluating','queued','pending']);
-const busyTabs=new Set(), panels=new Set(), playerEvents=new Map();
+const busyTabs=new Set(), panels=new Set(), playerEvents=new Map(), pageOrders=new Map(), pendingCaptures=new Map();
 let dbPromise=null,pollTimer=null,pollInFlight=false,uploadRunning=false,offscreenCreating=null;
 chrome.sidePanel.setPanelBehavior({openPanelOnActionClick:false}).catch(() => {});
 chrome.action.onClicked.addListener(tab => {
@@ -155,21 +155,54 @@ function sendProgress({tabId,streamId,environment}, progress) {
 function isAllowedMediaUrl(url) {
   try {
     const target = new URL(url);
-    const host = target.hostname;
-    return target.protocol === 'https:' && !target.port && !target.username && !target.password &&
-      (PLAYER_ORIGINS.has(target.origin) || host === 'vsdpro.local' || host.endsWith('.vsdpro.local'));
+    return target.protocol === 'http:' || target.protocol === 'https:';
   } catch { return false; }
 }
-
+function isVerintHost(url) {
+  try {
+    const target = new URL(url);
+    if (target.protocol !== 'http:' && target.protocol !== 'https:') return false;
+    const host = target.hostname.toLowerCase();
+    return host === 'securitasdirect.local' || host.endsWith('.securitasdirect.local') ||
+      host === 'securitasdirect.2.local' || host.endsWith('.securitasdirect.2.local') ||
+      host === 'vsdpro.local' || host.endsWith('.vsdpro.local');
+  } catch { return false; }
+}
+function decodeBase64Buffer(text) {
+  const binary = atob(text || '');
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes.buffer;
+}
+function basicAuthorization(username, password) {
+  let raw;
+  try { raw = `${decodeURIComponent(username)}:${decodeURIComponent(password)}`; }
+  catch { raw = `${username}:${password}`; }
+  if (typeof TextEncoder !== 'undefined' && typeof btoa === 'function') {
+    const bytes = new TextEncoder().encode(raw);
+    let binary = '';
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    return 'Basic ' + btoa(binary);
+  }
+  return 'Basic ' + btoa(unescape(encodeURIComponent(raw)));
+}
+function prepareMediaRequest(url, authorization) {
+  const target = new URL(url);
+  let header = authorization || '';
+  if (!header && (target.username || target.password)) header = basicAuthorization(target.username, target.password);
+  if (target.username || target.password) { target.username = ''; target.password = ''; }
+  return {url: target.href, authorization: header};
+}
 async function fetchBuffer(url, authorization) {
-  if (!isAllowedMediaUrl(url)) throw new Error('Origen de audio no permitido.');
-  for (let attempt = 0; ; attempt++) {
+  if (!isAllowedMediaUrl(url)) throw new Error('URL de audio no soportada por fetch directo.');
+  const request = prepareMediaRequest(url, authorization);
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const response = await fetch(url, {
-        headers: authorization ? {Authorization: authorization} : {},
-        credentials: 'omit',
+      const response = await fetch(request.url, {
+        headers: request.authorization ? {Authorization: request.authorization} : {},
+        credentials: 'include',
         cache: 'no-store',
-        redirect: 'error',
+        redirect: 'follow',
       });
       if (!response.ok) throw new Error(`HTTP ${response.status} al descargar audio.`);
       return await response.arrayBuffer();
@@ -179,32 +212,358 @@ async function fetchBuffer(url, authorization) {
     }
   }
 }
-async function assembleAudio(selection, plan, maxBytes = Infinity) {
-  const total = plan.fragmentUrls.length + 1, parts = new Array(total);
+const ORDER_RESPONSE_TYPES = new Set(['verint-media-chunk','verint-mse-chunk','verint-media-complete','verint-media-error']);
+function pageOrder(tabId, frameId, payload, timeoutMs = 300000) {
+  return new Promise((resolve, reject) => {
+    if (tabId == null || typeof chrome.tabs?.sendMessage !== 'function') {
+      reject(new Error('No hay una página disponible para descargar el audio.'));
+      return;
+    }
+    const requestId = crypto.randomUUID();
+    const entry = {tabId, mode: payload.mode, total: payload.total ?? null, items: new Map(),
+      timer: null, settled: false, complete: false, mimeType: '', cached: false};
+    const finish = (error, value) => {
+      if (entry.settled) return;
+      entry.settled = true;
+      clearTimeout(entry.timer);
+      pageOrders.delete(requestId);
+      if (error) reject(error); else resolve(value);
+    };
+    entry.settle = finish;
+    entry.touch = () => {
+      clearTimeout(entry.timer);
+      entry.timer = setTimeout(() => finish(new Error('La página no respondió a tiempo.')), timeoutMs);
+    };
+    entry.tryFinish = () => {
+      if (!entry.complete || entry.total == null || entry.items.size < entry.total) return;
+      if (entry.items.size > entry.total) { finish(new Error('La página devolvió más elementos de los esperados.')); return; }
+      const buffers = [];
+      for (let index = 0; index < entry.total; index++) {
+        const item = entry.items.get(index);
+        if (!item || item.received !== item.count) return;
+        try { buffers.push(decodeBase64Buffer(item.parts.join(''))); }
+        catch { finish(new Error('La página devolvió un audio no válido.')); return; }
+      }
+      if (entry.mode === 'capture') {
+        if (buffers.length <= 1) { finish(null, {buffer: buffers[0] || new ArrayBuffer(0), cached: entry.cached}); return; }
+        const totalBytes = buffers.reduce((sum, buffer) => sum + buffer.byteLength, 0);
+        const merged = new Uint8Array(totalBytes);
+        let offset = 0;
+        for (const buffer of buffers) { merged.set(new Uint8Array(buffer), offset); offset += buffer.byteLength; }
+        finish(null, {buffer: merged.buffer, cached: entry.cached});
+      } else {
+        finish(null, {buffers, cached: entry.cached});
+      }
+    };
+    entry.touch();
+    pageOrders.set(requestId, entry);
+    const message = {...payload.message, requestId};
+    const sending = frameId == null ? chrome.tabs.sendMessage(tabId, message) : chrome.tabs.sendMessage(tabId, message, {frameId});
+    Promise.resolve(sending).catch(() => {
+      if (!entry.settled) finish(new Error('El reproductor de la página no está disponible.'));
+    });
+  });
+}
+function handlePageOrderMessage(message, sender) {
+  const entry = pageOrders.get(message.requestId);
+  if (!entry || sender.tab?.id !== entry.tabId) return;
+  entry.touch();
+  if (message.type === 'verint-media-error') {
+    entry.settle(new Error(message.message || 'No se pudo descargar el audio desde la página.'));
+    return;
+  }
+  if (message.type === 'verint-media-complete') {
+    if (Number.isSafeInteger(message.total)) entry.total = message.total;
+    entry.complete = true;
+    if (entry.total == null) entry.total = entry.items.size;
+    entry.tryFinish();
+    return;
+  }
+  if (message.type !== 'verint-media-chunk' && message.type !== 'verint-mse-chunk') return;
+  if (entry.mode === 'fetch' && message.type !== 'verint-media-chunk') return;
+  if (entry.mode === 'capture' && message.type !== 'verint-mse-chunk') return;
+  const index = message.index;
+  if (!Number.isSafeInteger(index) || index < 0) return;
+  if (Number.isSafeInteger(message.total)) {
+    if (entry.total == null) entry.total = message.total;
+    else if (entry.total !== message.total) { entry.settle(new Error('Respuesta de la página incoherente.')); return; }
+  }
+  if (entry.total != null && index >= entry.total) { entry.settle(new Error('Índice de audio fuera de rango.')); return; }
+  const count = Number.isSafeInteger(message.parts) && message.parts > 0 ? message.parts : 1;
+  const part = Number.isSafeInteger(message.part) && message.part >= 0 ? message.part : 0;
+  if (part >= count) { entry.settle(new Error('Fragmento de audio no válido.')); return; }
+  let item = entry.items.get(index);
+  if (!item) { item = {parts: new Array(count), received: 0, count}; entry.items.set(index, item); }
+  if (item.count !== count) { entry.settle(new Error('Fragmento de audio no válido.')); return; }
+  if (item.parts[part] === undefined) item.received++;
+  item.parts[part] = typeof message.buffer === 'string' ? message.buffer : '';
+  if (message.mime) entry.mimeType = message.mime;
+  if (message.cached) entry.cached = true;
+  entry.tryFinish();
+}
+function pageFetchBuffers(selection, urls, headers) {
+  return pageOrder(selection.tabId, selection.frameId, {mode:'fetch', total:urls.length,
+    message:{type:'verint-fetch-media', urls, headers}}, 300000);
+}
+async function pageCaptureMedia(selection, captureId) {
+  const result = await pageOrder(selection.tabId, selection.frameId, {mode:'capture', total:null,
+    message:{type:'verint-capture-media', captureId}}, 300000);
+  return result?.buffer ?? result;
+}
+function urlExtension(url) {
+  try { return new URL(url).pathname.match(/\.([a-z0-9]{2,5})$/i)?.[1]?.toLowerCase() || ''; }
+  catch { return ''; }
+}
+const LABEL_BY_EXTENSION = {mp4:'MP4',m4v:'MP4',mov:'MP4',m4a:'M4A',mp3:'MP3',wav:'WAV',aac:'AAC',ogg:'OGG',oga:'OGG',opus:'Opus',webm:'WebM',flac:'FLAC',m3u8:'HLS',ts:'TS',m4s:'DASH'};
+const MIME_BY_EXTENSION = {mp4:'audio/mp4',m4v:'audio/mp4',mov:'audio/mp4',m4a:'audio/mp4',m4s:'audio/mp4',mp3:'audio/mpeg',wav:'audio/wav',aac:'audio/aac',ogg:'audio/ogg',oga:'audio/ogg',opus:'audio/ogg',webm:'audio/webm',flac:'audio/flac',m3u8:'application/vnd.apple.mpegurl',ts:'video/mp2t'};
+const LABEL_BY_MIME = {'audio/mpeg':'MP3','audio/mp3':'MP3','audio/wav':'WAV','audio/x-wav':'WAV','audio/aac':'AAC','audio/mp4':'MP4','video/mp4':'MP4','audio/ogg':'OGG','application/ogg':'OGG','audio/webm':'WebM','video/webm':'WebM','audio/flac':'FLAC','audio/opus':'Opus','video/mp2t':'TS','application/vnd.apple.mpegurl':'HLS','application/x-mpegurl':'HLS'};
+function mediaInfo(url, mime) {
+  const clean = String(mime || '').split(';')[0].trim().toLowerCase();
+  const ext = urlExtension(url);
+  const mimeType = clean && clean !== 'application/octet-stream' ? clean : (MIME_BY_EXTENSION[ext] || clean || 'application/octet-stream');
+  const label = LABEL_BY_EXTENSION[ext] || LABEL_BY_MIME[clean] || (clean.startsWith('audio/') ? clean.slice(6).toUpperCase() : 'Audio');
+  return {mimeType, label};
+}
+function extensionForMime(mime) {
+  const clean = String(mime || '').split(';')[0].trim().toLowerCase();
+  if (clean === 'audio/webm' || clean === 'video/webm') return '.webm';
+  if (clean === 'audio/mpeg' || clean === 'audio/mp3') return '.mp3';
+  if (['audio/wav', 'audio/x-wav', 'audio/wave'].includes(clean)) return '.wav';
+  if (['audio/aac', 'audio/aacp'].includes(clean)) return '.aac';
+  if (['audio/ogg', 'application/ogg', 'audio/opus'].includes(clean)) return '.ogg';
+  if (clean === 'audio/flac') return '.flac';
+  if (['video/mp2t', 'audio/mp2t'].includes(clean)) return '.ts';
+  return '.mp4';
+}
+function mediaName(name, extension = '.mp4') {
+  return `${sanitizeName(name) || 'llamada-verint'}${extension || '.mp4'}`;
+}
+function hlsAttribute(line, name) {
+  const pattern = new RegExp(`(?:^|[:,])${name}=("?)([^",]*)\\1`, 'i');
+  return pattern.exec(line)?.[2] || '';
+}
+function hlsSequenceIv(sequence) {
+  const iv = new Uint8Array(16);
+  let value = BigInt(Math.max(0, Number(sequence) || 0));
+  for (let i = 15; i >= 0 && value > 0n; i--) { iv[i] = Number(value & 0xffn); value >>= 8n; }
+  return Array.from(iv, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+function parseHls(text, playlistUrl) {
+  if (typeof text !== 'string' || !text.includes('#EXTM3U')) throw new Error('Lista HLS no compatible.');
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (lines.some(line => line.startsWith('#EXT-X-STREAM-INF'))) {
+    const mediaAudio = lines.find(line => line.startsWith('#EXT-X-MEDIA:') && /TYPE=AUDIO/i.test(line) && /URI=/i.test(line));
+    if (mediaAudio) {
+      const uri = hlsAttribute(mediaAudio, 'URI');
+      if (uri) return {kind:'master', variantUrl:new URL(uri, playlistUrl).href};
+    }
+    let best = '', bestScore = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (!lines[i].startsWith('#EXT-X-STREAM-INF')) continue;
+      let uri = '';
+      for (let j = i + 1; j < lines.length; j++) {
+        if (lines[j].startsWith('#')) continue;
+        uri = lines[j];
+        break;
+      }
+      if (!uri) continue;
+      const score = (/CODECS=.*(?:mp4a|aac|opus|mp3)/i.test(lines[i]) ? 2 : 0) + (/AUDIO=/i.test(lines[i]) ? 1 : 0);
+      if (score > bestScore) { bestScore = score; best = new URL(uri, playlistUrl).href; }
+    }
+    if (!best) throw new Error('Lista HLS maestra sin variantes.');
+    return {kind:'master', variantUrl:best};
+  }
+  const initLine = lines.find(line => line.startsWith('#EXT-X-MAP:'));
+  const initUrl = initLine ? new URL(hlsAttribute(initLine, 'URI'), playlistUrl).href : '';
+  const mediaSequenceLine = lines.find(line => line.startsWith('#EXT-X-MEDIA-SEQUENCE:'));
+  const mediaSequence = Number(mediaSequenceLine?.split(':')[1] || 0) || 0;
+  const fragmentUrls = [], keys = [];
+  let totalSeconds = 0, duration = 0, expectSegment = false, currentKey = null;
+  for (const line of lines) {
+    if (line.startsWith('#EXT-X-KEY:')) {
+      const method = hlsAttribute(line, 'METHOD').toUpperCase();
+      if (!method || method === 'NONE') currentKey = null;
+      else if (method === 'AES-128') {
+        const uri = hlsAttribute(line, 'URI');
+        if (!uri) throw new Error('Clave HLS sin URI.');
+        currentKey = {uri:new URL(uri, playlistUrl).href, iv:hlsAttribute(line, 'IV') || ''};
+      } else throw new Error(`Cifrado HLS no compatible: ${method}.`);
+    } else if (line.startsWith('#EXTINF:')) {
+      const match = /^#EXTINF:([\d.]+)/i.exec(line);
+      duration = match ? Number(match[1]) : 0;
+      expectSegment = true;
+    } else if (!line.startsWith('#') && expectSegment) {
+      const index = fragmentUrls.length;
+      fragmentUrls.push(new URL(line, playlistUrl).href);
+      keys.push(currentKey ? {uri:currentKey.uri, iv:currentKey.iv || hlsSequenceIv(mediaSequence + index)} : null);
+      totalSeconds += duration;
+      expectSegment = false;
+    }
+  }
+  if (!fragmentUrls.length) throw new Error('Lista HLS sin segmentos.');
+  return {kind:'media', initUrl, fragmentUrls, totalSeconds, keys};
+}
+function hlsMimeType(playlist) {
+  if (playlist?.initUrl) return 'audio/mp4';
+  const ext = urlExtension(playlist?.fragmentUrls?.[0] || '');
+  if (ext === 'ts') return 'video/mp2t';
+  if (ext === 'aac') return 'audio/aac';
+  if (ext === 'mp3') return 'audio/mpeg';
+  if (ext === 'webm') return 'audio/webm';
+  if (['mp4', 'm4s', 'm4a'].includes(ext)) return 'audio/mp4';
+  return 'video/mp2t';
+}
+function hexToBytes(value) {
+  const clean = String(value || '').replace(/^0x/i, '');
+  if (!/^[0-9a-f]+$/i.test(clean) || clean.length % 2) throw new Error('IV HLS no válido.');
+  const bytes = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  return bytes;
+}
+async function decryptAes128Cbc(buffer, keyBytes, ivBytes) {
+  if (!crypto?.subtle) throw new Error('Chrome no permite descifrar HLS AES-128.');
+  if (ivBytes.length !== 16) throw new Error('IV HLS no válido.');
+  const key = await crypto.subtle.importKey('raw', keyBytes, {name:'AES-CBC'}, false, ['decrypt']);
+  return crypto.subtle.decrypt({name:'AES-CBC', iv:ivBytes}, key, buffer);
+}
+async function pageFetchOne(selection, url, authorization, info) {
+  if (selection?.tabId == null) throw new Error('Este audio requiere descargarlo desde la página.');
+  let request = {url, authorization: authorization || ''};
+  if (isAllowedMediaUrl(url)) request = prepareMediaRequest(url, authorization);
+  const headers = request.authorization ? {Authorization: request.authorization} : {};
+  const result = await pageFetchBuffers(selection, [request.url], headers);
+  const buffer = result?.buffers?.[0];
+  if (!buffer) throw new Error('La página devolvió un audio vacío.');
+  info.usedPage = true;
+  info.fallback = true;
+  info.transport = result?.cached ? 'cache' : 'page';
+  return buffer;
+}
+async function loadPlanBuffer(selection, plan, url, info) {
+  if (typeof url === 'string' && url.startsWith('capture:')) {
+    info.usedPage = true;
+    info.transport = 'capture';
+    info.capture = true;
+    sendProgress(selection, {stage:'capturing', percent:0, method:info.method, fallback:false,
+      message:`Capturando ${info.method}…`});
+    return pageCaptureMedia(selection, url.slice(8));
+  }
+  if (isAllowedMediaUrl(url) || !/^(blob:|data:|capture:)/i.test(String(url || ''))) {
+    try { return await fetchBuffer(url, plan.authorization); }
+    catch (error) {
+      if (selection?.tabId == null) throw error;
+      try { return await pageFetchOne(selection, url, plan.authorization, info); }
+      catch (fallbackError) {
+        throw new Error(`No se pudo descargar el audio (${error.message}). Respaldo desde la página: ${fallbackError.message}`);
+      }
+    }
+  }
+  return pageFetchOne(selection, url, plan.authorization, info);
+}
+async function resolveHlsPlan(selection, plan, info) {
+  const target = plan.variantUrl || plan.manifestUrl;
+  const buffer = await loadPlanBuffer(selection, plan, target, info);
+  const text = new TextDecoder().decode(buffer);
+  const playlist = parseHls(text, target);
+  if (playlist.kind === 'master') throw new Error('Lista HLS maestra sin variante de audio.');
+  return playlist;
+}
+async function assembleAudio(selection, planInput, maxBytes = Infinity, info = {}) {
+  let plan = planInput;
+  info.method ??= plan.method || (plan.kind === 'dash' ? 'DASH' : plan.kind || 'audio');
+  info.transport ??= 'service-worker';
+  info.usedPage ??= false;
+  info.fallback ??= false;
+  if (plan.kind === 'hls' && plan.needsPlaylist) {
+    sendProgress(selection, {stage:'downloading', percent:0, method:info.method, message:'Capturando HLS: leyendo la lista…'});
+    const playlist = await resolveHlsPlan(selection, plan, info);
+    plan = {...plan, initUrl:playlist.initUrl || '', fragmentUrls:playlist.fragmentUrls || [],
+      totalSeconds:playlist.totalSeconds ?? plan.totalSeconds ?? null, keys:playlist.keys || [],
+      mimeType:plan.mimeType || hlsMimeType(playlist), needsPlaylist:false};
+  }
+  const hasInit = Boolean(plan.initUrl);
+  const fragmentUrls = Array.isArray(plan.fragmentUrls) ? plan.fragmentUrls : [];
+  const total = fragmentUrls.length + (hasInit ? 1 : 0);
+  if (!total) throw new Error('El audio no contiene elementos descargables.');
+  const parts = new Array(total);
   let completed = 0, lastPercent = -1, bytes = 0, cursor = 0, failure;
-  async function load(index, url) {
-    const buffer = await fetchBuffer(url, plan.authorization);
+  const keyCache = new Map();
+  const report = () => {
+    const percent = Math.floor(completed / total * 100);
+    if (percent === lastPercent && completed !== total) return;
+    lastPercent = percent;
+    const label = info.transport === 'capture' ? `Capturando ${info.method}` :
+      info.transport === 'cache' ? `Capturando respuestas del reproductor (${info.method})` :
+      `Descargando audio (${info.method}${info.usedPage ? ', desde la página' : ', directo'})`;
+    sendProgress(selection, {stage:'downloading', percent, completed, total, method:info.method,
+      fallback:Boolean(info.fallback), message:`${label}: ${completed}/${total} elementos`});
+  };
+  async function loadItem(index, url, keySpec) {
+    let buffer = await loadPlanBuffer(selection, plan, url, info);
+    if (keySpec) {
+      let keyBytes = keyCache.get(keySpec.uri);
+      if (!keyBytes) {
+        keyBytes = await loadPlanBuffer(selection, plan, keySpec.uri, info);
+        keyCache.set(keySpec.uri, keyBytes);
+      }
+      buffer = await decryptAes128Cbc(buffer, new Uint8Array(keyBytes), hexToBytes(keySpec.iv));
+    }
     bytes += buffer.byteLength;
     if (bytes > maxBytes) throw new Error('El audio supera el límite de 50 MiB de Verosec.');
     parts[index] = buffer;
-    const percent = Math.floor(++completed / total * 100);
-    if (percent !== lastPercent) {
-      lastPercent = percent;
-      sendProgress(selection, {stage:'downloading', percent, completed, total,
-        message:`Descargando audio: ${completed}/${total} elementos`});
-    }
+    completed++;
+    report();
   }
-  await load(0, plan.initUrl);
+  if (hasInit) await loadItem(0, plan.initUrl, null);
   async function worker() {
-    while (!failure && cursor < plan.fragmentUrls.length) {
+    while (!failure && cursor < fragmentUrls.length) {
       const index = cursor++;
-      try { await load(index + 1, plan.fragmentUrls[index]); }
+      try { await loadItem(index + (hasInit ? 1 : 0), fragmentUrls[index], plan.keys?.[index] || null); }
       catch (error) { failure ??= error; }
     }
   }
-  await Promise.all(Array.from({length:Math.min(6, total - 1)}, worker));
+  if (fragmentUrls.length) await Promise.all(Array.from({length:Math.min(6, fragmentUrls.length)}, worker));
   if (failure) throw failure;
-  return new Blob(parts, {type:'audio/mp4'});
+  const mimeType = plan.mimeType || (hasInit ? 'audio/mp4' : 'application/octet-stream');
+  info.mimeType = mimeType;
+  return new Blob(parts, {type:mimeType});
+}
+async function captureTabAudio(selection, info) {
+  if (selection?.tabId == null) throw new Error('No hay pestaña para capturar el audio.');
+  if (!chrome.tabCapture?.getMediaStreamId) throw new Error('Chrome no permite capturar el audio de la pestaña.');
+  const streamId = await chrome.tabCapture.getMediaStreamId({targetTabId:selection.tabId});
+  info.method = info.method || 'Captura en tiempo real';
+  info.transport = 'tabCapture';
+  info.usedPage = true;
+  info.fallback = true;
+  info.capture = true;
+  const key = crypto.randomUUID();
+  const capture = {key, streamId:selection.streamId, tabId:selection.tabId};
+  const stopped = new Promise((resolve, reject) => { capture.resolve = resolve; capture.reject = reject; });
+  pendingCaptures.set(selection.tabId, capture);
+  sendProgress(selection, {stage:'capturing', percent:0, method:info.method, fallback:true,
+    message:'Capturando el audio de la pestaña en tiempo real. Pulsa «Detener captura» o espera a que termine la reproducción.'});
+  try {
+    await offscreenMessage('START_CAPTURE', {streamId, key});
+    await stopped;
+  } catch (error) {
+    pendingCaptures.delete(selection.tabId);
+    await offscreenMessage('STOP_CAPTURE', {key, discard:true}).catch(() => {});
+    throw error;
+  }
+  pendingCaptures.delete(selection.tabId);
+  await offscreenMessage('STOP_CAPTURE', {key});
+  const blob = await transact(DOWNLOADS, 'readonly', (store, done) => {
+    const request = store.get(key);
+    request.onsuccess = () => done(request.result);
+  });
+  await transact(DOWNLOADS, 'readwrite', store => store.delete(key));
+  if (!blob) throw new Error('La captura no produjo audio.');
+  info.mimeType = blob.type || 'audio/webm';
+  return blob;
+}
+function extractPlan(selection, plan, maxBytes, info) {
+  return plan.kind === 'stream' ? captureTabAudio(selection, info) : assembleAudio(selection, plan, maxBytes, info);
 }
 async function fetchJson(environment,path,options={}){const r=await fetch(ENVIRONMENTS[environment].origin+path,{cache:'no-store',...options}),text=await r.text();let data={};try{data=JSON.parse(text);}catch{}return{ok:r.ok,status:r.status,data};}
 async function confirmUpload(op,data){const patch={evaluationId:data.id,status:data.status||'uploaded',queueState:data.queue_state??null,position:data.position??null,runGeneration:data.run_generation??null,score:data.score??null,errorMessage:data.error_message??null,state:'uploaded',audioBlob:null,callMetadata:null,updatedAt:Date.now(),lastSyncAt:Date.now()};await updateOp(op.uploadKey,patch);broadcast({type:'STATE_UPDATED'});resumePolling();}
@@ -236,7 +595,7 @@ async function uploadOperation(op) {
   if (op.audioBlob.size > MAX_UPLOAD) return failUpload(op, 'El audio supera el límite de 50 MiB de Verosec.');
   await updateOp(op.uploadKey, {state:'uploading', attempts:(op.attempts||0)+1, nextRetryAt:0, updatedAt:Date.now()});
   const body = new FormData();
-  body.append('file', op.audioBlob, `${op.userFilename}.mp4`);
+  body.append('file', op.audioBlob, `${op.userFilename}${op.fileExtension || extensionForMime(op.audioBlob.type)}`);
   body.append('user_filename', op.userFilename);
   body.append('previous_call', op.previousCall ? 'true' : 'false');
   if (op.callMetadata) body.append('call_metadata', JSON.stringify(op.callMetadata));
@@ -256,10 +615,7 @@ async function uploadOperation(op) {
   return keyed ? retryLater(op, message) : uncertain();
 }
 async function processUploads(){if(uploadRunning)return;uploadRunning=true;try{while(true){const ops=(await getOps()).filter(o=>['prepared','uploading'].includes(o.state)).sort((a,b)=>a.createdAt-b.createdAt);if(!ops.length)break;const now=Date.now(),op=ops.find(o=>!o.nextRetryAt||o.nextRetryAt<=now);if(!op){const next=Math.min(...ops.map(o=>o.nextRetryAt||now));setTimeout(processUploads,Math.max(1000,next-now));break;}await uploadOperation(op);}}finally{uploadRunning=false;}}
-function isVerintPage(url) {
-  try { return PLAYER_ORIGINS.has(new URL(url).origin); }
-  catch { return false; }
-}
+function isVerintPage(url) { return isVerintHost(url); }
 
 async function activeVerintTab() {
   const [tab] = await chrome.tabs.query({active:true, lastFocusedWindow:true});
@@ -282,13 +638,16 @@ async function handleTab(selection, localOnly = false) {
   try {
     if (environment !== await selectedEnvironment()) throw new Error('El entorno cambió. Confirma de nuevo.');
     const initial = await confirmedCall(tabId, streamId);
-    const {plan, metadata} = initial;
+    const {plan, metadata, frameId} = initial;
+    const targetSelection = {...selection, frameId};
     const revalidate = async () => {
       if (environment !== await selectedEnvironment()) throw new Error('El entorno cambió. Confirma de nuevo.');
       const current = await confirmedCall(tabId, streamId);
-      if (current.selectionSequence !== initial.selectionSequence || current.documentId !== initial.documentId) {
+      if (current.selectionSequence !== initial.selectionSequence || current.documentId !== initial.documentId ||
+          current.plan.kind !== plan.kind || (plan.kind !== 'dash' && current.mediaSequence !== initial.mediaSequence)) {
         throw new Error('La selección del reproductor cambió. Confirma de nuevo.');
       }
+      return current;
     };
     if (!localOnly) {
       const existing = (await getOps()).find(op => op.streamId === streamId && operationEnvironment(op) === environment);
@@ -297,20 +656,44 @@ async function handleTab(selection, localOnly = false) {
     const baseName = suggestCallFilename(metadata, await selectedFilenameFields()) || await requestName(tabId);
     if (!baseName) throw new Error('Indica un nombre para el archivo.');
     await revalidate();
-    sendProgress(selection, {stage:'downloading', percent:0, message:'Preparando la descarga del audio.'});
-    const audioBlob = await assembleAudio(selection, plan, localOnly ? Infinity : MAX_UPLOAD);
+    sendProgress(selection, {stage:'downloading', percent:0, method:plan.method || plan.kind || 'audio',
+      message:'Preparando la extracción del audio.'});
+    const info = {method:plan.method || plan.kind || 'audio'};
+    const maxBytes = localOnly ? Infinity : MAX_UPLOAD;
+    let audioBlob;
+    try {
+      audioBlob = await extractPlan(targetSelection, plan, maxBytes, info);
+    } catch (primaryError) {
+      const {fallbackPlan:fallback} = await revalidate();
+      if (!fallback || fallback === plan || plan.kind === 'stream') throw primaryError;
+      info.usedFallbackPlan = true;
+      info.fallback = true;
+      info.method = fallback.method || fallback.kind || 'respaldo';
+      info.transport = fallback.kind === 'stream' ? 'tabCapture' : (fallback.kind === 'mse' || fallback.kind === 'blob' ? 'capture' : 'page');
+      sendProgress(selection, {stage:'downloading', percent:0, fallback:true, method:info.method,
+        message:`La descarga directa falló (${primaryError.message}). Usando respaldo: ${info.method}.`});
+      audioBlob = await extractPlan(targetSelection, fallback, maxBytes, info);
+    }
     await revalidate();
+    const extension = extensionForMime(info.mimeType || audioBlob.type);
+    const fallbackNote = info.fallback ?
+      ` Respaldo: ${info.transport === 'tabCapture' ? 'captura en tiempo real' :
+        info.transport === 'page' ? 'descarga desde la página' :
+        info.transport === 'cache' ? 'respuestas del reproductor' : 'captura de la página'}.` : '';
     if (localOnly) {
-      await downloadLocal(audioBlob, baseName);
-      sendProgress(selection, {stage:'done', percent:100, message:'Descarga MP4 iniciada.'});
+      await downloadLocal(audioBlob, baseName, extension);
+      sendProgress(selection, {stage:'done', percent:100, method:info.method,
+        message:`Descarga iniciada (${info.method}).${fallbackNote}`});
       return;
     }
     const now = Date.now();
     const duplicate = await insertOperation({uploadKey:crypto.randomUUID(), environment, streamId, userFilename:baseName,
+      fileExtension:extension, mimeType:info.mimeType || audioBlob.type || '', extractionMethod:info.method,
       previousCall:Boolean(previousCall), callMetadata:metadata, createdAt:now, updatedAt:now,
       state:'prepared', attempts:0, nextRetryAt:0, audioBlob});
     if (duplicate) return reportExisting(selection, duplicate);
-    sendProgress(selection, {stage:'done', percent:100, message:'Llamada preparada y añadida a la cola de subida.'});
+    sendProgress(selection, {stage:'done', percent:100, method:info.method,
+      message:`Llamada preparada y añadida a la cola de subida. Método: ${info.method}.${fallbackNote}`});
     broadcast({type:'STATE_UPDATED'});
     processUploads();
   } finally { busyTabs.delete(tabId); }
@@ -329,8 +712,12 @@ async function getActiveMedia() {
   const callMetadata = state?.metadata ?? null;
   if (!state?.plan) return {active:null, mediaStatus:state?.mediaStatus ?? 'not-connected', callMetadata};
   const {plan} = state;
+  const fragmentCount = Array.isArray(plan.fragmentUrls) ? plan.fragmentUrls.length : 0;
+  const fragments = plan.kind === 'stream' ? 1 : fragmentCount || (plan.initUrl || plan.kind === 'hls' ? 1 : 0);
   return {mediaStatus:'ready', callMetadata, active:{
-    tabId:tab.id, streamId:plan.streamId, fragments:plan.fragmentUrls.length, totalSeconds:plan.totalSeconds,
+    tabId:tab.id, streamId:plan.streamId, fragments, totalSeconds:plan.totalSeconds ?? null,
+    method:plan.method || plan.kind || 'audio',
+    extension:extensionForMime(plan.mimeType || ''),
     suggestedName:suggestCallFilename(callMetadata, await selectedFilenameFields()),
   }};
 }
@@ -454,8 +841,8 @@ function resumePolling(){if(pollTimer||pollInFlight)return;pollTimer=setTimeout(
 async function offscreenMessage(type, fields) {
   const contexts = await chrome.runtime.getContexts({contextTypes:['OFFSCREEN_DOCUMENT']});
   if (!contexts.length) {
-    offscreenCreating ??= chrome.offscreen.createDocument({url:'offscreen.html', reasons:['BLOBS','AUDIO_PLAYBACK'],
-      justification:'Preparar archivos de descarga local y reproducir avisos de evaluación.'})
+    offscreenCreating ??= chrome.offscreen.createDocument({url:'offscreen.html', reasons:['BLOBS','AUDIO_PLAYBACK','USER_MEDIA'],
+      justification:'Preparar descargas locales, reproducir avisos y capturar audio de la pestaña.'})
       .finally(() => { offscreenCreating = null; });
     await offscreenCreating;
   }
@@ -477,14 +864,11 @@ async function downloadBlob(key, filename, temporary = false) {
   }
   return true;
 }
-function mp4Name(name) {
-  return `${sanitizeName(name) || 'llamada-verint'}.mp4`;
-}
-async function downloadLocal(blob, name) {
+async function downloadLocal(blob, name, extension = '.mp4') {
   const key = crypto.randomUUID();
   await transact(DOWNLOADS, 'readwrite', store => store.add(blob, key));
   try {
-    if (!await downloadBlob(key, mp4Name(name), true)) throw new Error('El audio temporal no está disponible.');
+    if (!await downloadBlob(key, mediaName(name, extension), true)) throw new Error('El audio temporal no está disponible.');
   }
   finally { await transact(DOWNLOADS, 'readwrite', store => store.delete(key)); }
 }
@@ -507,12 +891,16 @@ async function panelAction(message) {
   } else if (message.type === 'DOWNLOAD_OPERATION') {
     const op = await getOp(message.uploadKey);
     if (!op || operationEnvironment(op) !== environment) throw new Error('No se encontró la operación.');
-    if (op.audioBlob && await downloadBlob(op.uploadKey, mp4Name(op.userFilename))) return {ok:true};
+    if (op.audioBlob && await downloadBlob(op.uploadKey, mediaName(op.userFilename, op.fileExtension || extensionForMime(op.audioBlob.type)))) return {ok:true};
     const current = op.audioBlob ? await getOp(op.uploadKey) : op;
     if (current?.evaluationId && current.state !== 'withdrawn') await downloadRecording(environment, current.evaluationId);
     else throw new Error('El audio no está disponible.');
   } else if (message.type === 'DOWNLOAD_RECORDING') {
     await downloadRecording(environment, message.id);
+  } else if (message.type === 'STOP_CAPTURE') {
+    const capture = pendingCaptures.get(message.tabId);
+    if (!capture || capture.streamId !== message.streamId) throw new Error('No hay una captura en curso para esta llamada.');
+    capture.resolve();
   } else if (message.type === 'RETRY_OPERATION') {
     const op = await getOp(message.uploadKey);
     if (!op || operationEnvironment(op) !== environment || op.state !== 'error' || op.evaluationId || op.uncertain || !op.audioBlob) {
@@ -538,7 +926,109 @@ async function panelAction(message) {
   return {ok:true};
 }
 
-async function recordPlayerEvent(message, {tab:{id:tabId}, documentId}) {
+function promoteFallback(state) {
+  if (!state?.fallbackPlan) return false;
+  state.plan = state.fallbackPlan;
+  if (state.plan.streamId) state.streamId = state.plan.streamId;
+  state.mediaStatus = 'ready';
+  delete state.fallbackPlan;
+  return true;
+}
+function isHlsMediaUrl(url) {
+  try { return /\.m3u8(?:[?#]|$)/i.test(new URL(url).href); } catch { return false; }
+}
+function buildMediaPlan(message, authorization, streamId) {
+  const {url = '', kind = '', mimeType = '', playlistText = '', source = '', captureId = ''} = message;
+  const normalizedKind = kind || (isHlsMediaUrl(url) ? 'hls' : '');
+  if (normalizedKind === 'stream' || source === 'srcObject') {
+    return {kind:'stream', method:'Captura en tiempo real', manifestUrl:'', initUrl:'', fragmentUrls:[],
+      totalSeconds:null, mimeType:'audio/webm', authorization, streamId, captureId:''};
+  }
+  if (normalizedKind === 'hls' || isHlsMediaUrl(url)) {
+    const base = {kind:'hls', method:'HLS', manifestUrl:url, authorization, streamId, initUrl:'',
+      fragmentUrls:[], totalSeconds:null, mimeType:'', needsPlaylist:true, variantUrl:'', keys:[]};
+    if (playlistText) {
+      try {
+        const playlist = parseHls(playlistText, url);
+        if (playlist.kind === 'master') return {...base, variantUrl:playlist.variantUrl};
+        return {...base, ...playlist, needsPlaylist:false, mimeType:hlsMimeType(playlist)};
+      } catch { return null; }
+    }
+    return base;
+  }
+  if (normalizedKind === 'mse' || source === 'mse' || url.startsWith('mse:')) {
+    if (!captureId) return null;
+    return {kind:'mse', method:'MediaSource', manifestUrl:url, authorization, streamId,
+      initUrl:`capture:${captureId}`, fragmentUrls:[], totalSeconds:null, mimeType:mimeType || 'audio/mp4', captureId};
+  }
+  if (normalizedKind === 'blob' || url.startsWith('blob:') || url.startsWith('data:') || source === 'blob') {
+    if (!captureId && !url) return null;
+    const info = mediaInfo(url, mimeType);
+    const mime = info.mimeType === 'application/octet-stream' ? (mimeType || '') : info.mimeType;
+    return {kind:'blob', method:url.startsWith('data:') ? 'data:' : 'blob:', manifestUrl:url, authorization, streamId,
+      initUrl:captureId ? `capture:${captureId}` : url, fragmentUrls:[], totalSeconds:null, mimeType:mime, captureId};
+  }
+  if (normalizedKind === 'progressive' || normalizedKind === 'file') {
+    if (!isAllowedMediaUrl(url)) return null;
+    const info = mediaInfo(url, mimeType);
+    return {kind:'file', method:info.label, manifestUrl:url, authorization, streamId, initUrl:url,
+      fragmentUrls:[], totalSeconds:null, mimeType:info.mimeType};
+  }
+  return null;
+}
+async function recordMediaEvent(message, {tabId, documentId, frameId}, state) {
+  const {streamId, mediaSequence, authorization, url} = message;
+  if (typeof streamId !== 'string' || !streamId || !Number.isSafeInteger(mediaSequence) || mediaSequence < 1) return;
+  if (state?.documentId && state.documentId !== documentId) state = null;
+  if (state?.documentId === documentId && state.mediaSequence >= mediaSequence) return;
+  const existingAuthorization = (state?.plan?.manifestUrl === url && state.plan.authorization) || state?.authorization || '';
+  const plan = buildMediaPlan(message, authorization || existingAuthorization, streamId);
+  const dashFlow = Boolean(state && state.documentId === documentId &&
+    Number.isSafeInteger(state.selectionSequence) && state.selectionSequence >= 1);
+  const captureLike = kind => kind === 'mse' || kind === 'blob' || kind === 'stream';
+  const primaryKind = state?.plan?.kind;
+  const protectPrimary = dashFlow && state.mediaStatus === 'ready' && (primaryKind === 'dash' || primaryKind === 'hls');
+  if (dashFlow && state.mediaStatus === 'loading') {
+    if (!plan) return;
+    await setTabState(tabId, {...state, documentId, frameId, mediaSequence, fallbackPlan:plan});
+    return;
+  }
+  if (protectPrimary) {
+    if (!plan) return;
+    if (primaryKind === 'hls' && plan.kind === 'hls' && plan.manifestUrl !== state.plan.manifestUrl) {
+      // A new HLS playlist replaces the previous one in a single-page player.
+    } else {
+      const previous = state.fallbackPlan;
+      if (!previous || captureLike(plan.kind) || !captureLike(previous.kind)) {
+        await setTabState(tabId, {...state, documentId, frameId, mediaSequence, fallbackPlan:plan});
+      } else {
+        await setTabState(tabId, {...state, documentId, frameId, mediaSequence});
+      }
+      return;
+    }
+  }
+  if (!plan) {
+    if (dashFlow && state.plan) return;
+    const next = {...(state?.documentId === documentId ? state : {}), documentId, frameId, mediaSequence, mediaStatus:'unsupported'};
+    delete next.plan;
+    delete next.fallbackPlan;
+    await setTabState(tabId, next);
+    broadcast({type:'ACTIVE_UPDATED'});
+    return;
+  }
+  const sameStream = state?.streamId === streamId && Boolean(state?.plan);
+  const metadata = sameStream ? state.metadata : null;
+  const next = {...(state?.documentId === documentId ? state : {}),
+    documentId, frameId, mediaSequence,
+    selectionSequence: state?.documentId === documentId && Number.isSafeInteger(state.selectionSequence) ? state.selectionSequence : 0,
+    streamId, mediaStatus:'ready', plan};
+  if (metadata) next.metadata = metadata; else delete next.metadata;
+  delete next.authorization;
+  delete next.fallbackPlan;
+  await setTabState(tabId, next);
+  broadcast({type:'ACTIVE_UPDATED'});
+}
+async function recordPlayerEvent(message, {tab:{id:tabId}, documentId, frameId}) {
   const state = await getTabState(tabId);
   const {type, streamId, selectionSequence, url, text, authorization} = message;
   if (type === 'verint-ready') {
@@ -548,11 +1038,26 @@ async function recordPlayerEvent(message, {tab:{id:tabId}, documentId}) {
     }
     return;
   }
+  if (type === 'verint-media-ended') {
+    const capture = pendingCaptures.get(tabId);
+    if (capture && (!message.streamId || capture.streamId === message.streamId)) capture.resolve();
+    return;
+  }
+  if (type === 'verint-media') {
+    await recordMediaEvent(message, {tabId, documentId, frameId}, state);
+    return;
+  }
   if (typeof streamId !== 'string' || !Number.isSafeInteger(selectionSequence) || selectionSequence < 1) return;
   if (type === 'verint-selection') {
     if (streamIdFromUrl(url) !== streamId ||
         (state?.documentId === documentId && state.selectionSequence >= selectionSequence)) return;
-    await setTabState(tabId, {documentId, selectionSequence, streamId, mediaStatus:streamId ? 'loading' : 'unsupported'});
+    const previousPlan = state?.documentId === documentId ?
+      (state.plan && !['dash','hls'].includes(state.plan.kind) ? state.plan : state?.fallbackPlan) : null;
+    const sameCall = state?.documentId === documentId && (state.streamId === streamId || !state.selectionSequence);
+    const carry = sameCall ? previousPlan : null;
+    const next = {documentId, frameId, selectionSequence, streamId, mediaStatus:streamId ? 'loading' : 'unsupported'};
+    if (carry) next.fallbackPlan = carry;
+    await setTabState(tabId, next);
     broadcast({type:'ACTIVE_UPDATED'});
     return;
   }
@@ -560,18 +1065,21 @@ async function recordPlayerEvent(message, {tab:{id:tabId}, documentId}) {
   if (type === 'verint-manifest-error' && message.reason === 'unreadable') {
     delete state.plan;
     delete state.authorization;
-    state.mediaStatus = 'unreadable';
+    if (!promoteFallback(state)) state.mediaStatus = 'unreadable';
   } else if (type === 'verint-manifest' && streamIdFromUrl(url) === streamId && typeof text === 'string') {
     delete state.plan;
     try {
       const plan = parseDash(text, url, authorization || state.authorization);
+      plan.kind = 'dash';
+      plan.method = 'DASH';
+      plan.mimeType = 'audio/mp4';
       if (isAllowedMediaUrl(plan.initUrl) && plan.fragmentUrls.every(isAllowedMediaUrl)) {
         state.plan = plan;
         state.mediaStatus = 'ready';
-      } else {
-        state.mediaStatus = 'blocked-source';
+      } else if (!promoteFallback(state)) {
+        state.mediaStatus = 'unsupported';
       }
-    } catch { state.mediaStatus = 'unsupported'; }
+    } catch { if (!promoteFallback(state)) state.mediaStatus = 'unsupported'; }
     delete state.authorization;
   } else if (type === 'verint-auth' && streamIdFromUrl(url) === streamId && typeof authorization === 'string') {
     if (state.plan) state.plan.authorization = authorization;
@@ -590,10 +1098,7 @@ function serializePlayerEvent(tabId, callback) {
   playerEvents.set(tabId, next);
   next.then(() => { if (playerEvents.get(tabId) === next) playerEvents.delete(tabId); });
 }
-const PLAYER_ORIGINS = new Set([
-  'https://verint15sd.sp.securitasdirect.local', 'https://verint15sd.sp.securitasdirect.2.local',
-]);
-const PLAYER_MESSAGES = new Set(['verint-ready','verint-selection','verint-manifest','verint-manifest-error','verint-auth','verint-metadata']);
+const PLAYER_MESSAGES = new Set(['verint-ready','verint-selection','verint-manifest','verint-manifest-error','verint-auth','verint-metadata','verint-media','verint-media-ended']);
 
 chrome.runtime.onMessage.addListener((message,sender,sendResponse) => {
   if (!message || message.target === 'offscreen') return;
@@ -601,9 +1106,14 @@ chrome.runtime.onMessage.addListener((message,sender,sendResponse) => {
     panelAction(message).then(sendResponse, error => sendResponse({error:error.message}));
     return true;
   }
-  if (sender.tab?.id != null && isVerintPage(sender.tab.url) && sender.documentId &&
-      PLAYER_ORIGINS.has(sender.origin) && PLAYER_MESSAGES.has(message.type)) {
-    serializePlayerEvent(sender.tab.id, () => recordPlayerEvent(message, sender));
+  if (sender.tab?.id != null && isVerintPage(sender.tab.url)) {
+    if (ORDER_RESPONSE_TYPES.has(message.type)) {
+      handlePageOrderMessage(message, sender);
+      return;
+    }
+    if (sender.documentId && isVerintHost(sender.origin || sender.url) && PLAYER_MESSAGES.has(message.type)) {
+      serializePlayerEvent(sender.tab.id, () => recordPlayerEvent(message, sender));
+    }
   }
 });
 chrome.runtime.onConnect.addListener(port => {
@@ -625,6 +1135,12 @@ chrome.downloads.onChanged.addListener(async change => {
   } catch { /* The offscreen document may already have released its URLs. */ }
 });
 function clearPlayer(id) {
+  const capture = pendingCaptures.get(id);
+  if (capture) {
+    pendingCaptures.delete(id);
+    capture.reject(new Error('La pestaña se cerró durante la captura.'));
+    offscreenMessage('STOP_CAPTURE', {key:capture.key, discard:true}).catch(() => {});
+  }
   serializePlayerEvent(id, async () => {
     await chrome.storage.session.remove(await tabKey(id));
     broadcast({type:'ACTIVE_UPDATED'});

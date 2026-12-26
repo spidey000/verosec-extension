@@ -9,7 +9,8 @@ const read = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
 const listener = {addListener() {}};
 const verintUrl = 'https://verint15sd.sp.securitasdirect.local/';
 function worker() {
-  const context = vm.createContext({crypto, Blob, TextDecoder, FormData, AbortController, URL, URLSearchParams, console, verintUrl,
+  const context = vm.createContext({crypto, Blob, TextDecoder, TextEncoder, btoa, atob, queueMicrotask,
+    FormData, AbortController, URL, URLSearchParams, console, verintUrl,
     setTimeout() {}, clearTimeout() {}, importScripts() {}, chrome:{
       sidePanel:{setPanelBehavior:async () => {}}, action:{onClicked:listener}, alarms:{create() {},onAlarm:listener},
       runtime:{onMessage:{addListener(fn) { context.onMessage = fn; }},onConnect:listener,onInstalled:listener,onStartup:listener},
@@ -206,7 +207,8 @@ test('DASH toma la pista de audio y resuelve el fin de una repetición con el si
 
 function playback(context) {
   run(context, `
-    let current, tabUrl=verintUrl, mediaFetches=0, uploads=0, manualNames=0, downloads=0;
+    let current, tabUrl=verintUrl, mediaFetches=0, uploads=0, manualNames=0, downloads=0, downloadArgs=null;
+    const progress=[], sentOrders=[];
     const url = verintUrl + 'streamer/demo/manifest.mpd';
     const mpd = '<MPD mediaPresentationDuration="PT1S"><Period><AdaptationSet contentType="audio">' +
       '<Representation id="audio"><SegmentTemplate duration="1" initialization="init.m4s" media="$Number$.m4s"/>' +
@@ -220,21 +222,34 @@ function playback(context) {
     getOps = async () => [{uploadKey:'queued',environment:'dev',state:'prepared',createdAt:1}];
     selectedEnvironment = async () => 'dev';
     processUploads = async () => { uploads++; };
-    downloadLocal = async () => { downloads++; };
+    downloadLocal = async (blob, name, extension = '.mp4') => { downloads++; downloadArgs = {blob, name, extension}; };
+    sendProgress = (selection, fields) => { progress.push(fields); };
     globalThis.fetch = async () => { mediaFetches++; return {ok:true,arrayBuffer:async () => new ArrayBuffer(1)}; };
-    const sender = () => ({tab:{id:1,url:tabUrl},origin:new URL(verintUrl).origin,documentId:'player'});
+    const sender = () => ({tab:{id:1,url:tabUrl},origin:new URL(tabUrl).origin,documentId:'player',frameId:0});
     const event = async (type, options) => {
       onMessage({type:'verint-'+type, streamId:'demo', selectionSequence:1, url, text:mpd,...options}, sender());
       await playerEvents.get(1);
     };
-    const action = type => panelAction({type,environment:'dev',tabId:1,streamId:'demo'});
+    const media = async options => {
+      onMessage({type:'verint-media', ...options}, sender());
+      await playerEvents.get(1);
+    };
+    const deliver = message => onMessage(message, sender());
+    const action = (type, streamId = 'demo') => panelAction({type,environment:'dev',tabId:1,streamId});
   `);
 }
 
 test('la extensión solo captura en Verint, incluso si un iframe válido está en otra web', async () => {
   const manifest = JSON.parse(read('manifest.json'));
+  const expectedMatches = [
+    'https://*.securitasdirect.local/*', 'http://*.securitasdirect.local/*',
+    'https://*.securitasdirect.2.local/*', 'http://*.securitasdirect.2.local/*',
+    'https://*.vsdpro.local/*', 'http://*.vsdpro.local/*',
+  ];
+  assert.deepEqual(manifest.host_permissions, ['<all_urls>']);
+  assert.ok(manifest.permissions.includes('tabCapture'));
   for (const script of manifest.content_scripts) {
-    assert.deepEqual(script.matches, [verintUrl + '*', verintUrl.replace('.local', '.2.local') + '*']);
+    assert.deepEqual(script.matches, expectedMatches);
     assert.equal(script.run_at, 'document_start');
     assert.equal(script.all_frames, true);
   }
@@ -284,17 +299,18 @@ test('el diagnóstico distingue conexión, DASH ilegible, formato y transporte',
   await run(context, `event('manifest',{text:'<MPD/>'})`);
   await status('unsupported');
   await run(context, `event('manifest',{text:mpd.replace('media="','media="http://test.vsdpro.local/')})`);
-  await status('blocked-source');
-  await assert.rejects(run(context, `action('EXTRACT_ACTIVE')`), /cambió/);
-  await assert.rejects(run(context, `action('DOWNLOAD_ACTIVE')`), /cambió/);
-  assert.equal(run(context, 'mediaFetches + uploads + downloads'), 0);
+  await status('ready');
   await run(context, `event('manifest',{url:url.replace('https:', 'http:')})`);
-  await status('blocked-source');
+  await status('ready');
+  await run(context, `event('manifest',{text:mpd.replace('media="','media="blob:https://test.vsdpro.local/')})`);
+  await status('unsupported');
+  assert.equal(run(context, 'mediaFetches + uploads + downloads'), 0);
 
   await run(context, `event('manifest')`);
   const summary = await run(context, 'getActiveMedia()');
   assert.equal(summary.active.suggestedName, '');
   assert.equal(summary.active.fragments, 1);
+  assert.equal(summary.active.method, 'DASH');
   await run(context, `action('DOWNLOAD_ACTIVE')`);
   assert.equal(run(context, 'manualNames'), 1);
   assert.equal(run(context, 'mediaFetches'), 2);
@@ -305,4 +321,315 @@ test('el diagnóstico distingue conexión, DASH ilegible, formato y transporte',
   await status('unsupported');
   await run(context, `event('manifest')`);
   await status('unsupported');
+});
+
+test('acepta cualquier URL HTTP o HTTPS y convierte usuario y contraseña en Basic', async () => {
+  const context = worker();
+  const result = await run(context, `
+    (async () => {
+      const allowed = ['http://unknown.test:8080/a.mp3', 'https://10.0.0.5:8443/b.mp4',
+        'http://user:pass@host.test/c.mp3'].map(isAllowedMediaUrl);
+      const rejected = ['blob:https://host.test/x', 'data:audio/mp3;base64,AA==', 'ftp://host.test/a.mp3', 'not a url']
+        .map(isAllowedMediaUrl);
+      let seen;
+      globalThis.fetch = async (url, options) => {
+        seen = {url, options};
+        return {ok:true, arrayBuffer:async () => new ArrayBuffer(2)};
+      };
+      await fetchBuffer('http://user:p%40ss@intranet.test:8081/audio.mp3?x=1');
+      return {allowed, rejected, seenUrl:seen.url, credentials:seen.options.credentials,
+        redirect:seen.options.redirect, auth:seen.options.headers.Authorization};
+    })();
+  `);
+  assert.deepEqual(Array.from(result.allowed), [true, true, true]);
+  assert.deepEqual(Array.from(result.rejected), [false, false, false, false]);
+  assert.equal(result.seenUrl, 'http://intranet.test:8081/audio.mp3?x=1');
+  assert.equal(result.credentials, 'include');
+  assert.equal(result.redirect, 'follow');
+  assert.equal(result.auth, 'Basic ' + Buffer.from('user:p@ss').toString('base64'));
+});
+
+test('acepta páginas http, *.securitasdirect.local, *.2.local y *.vsdpro.local', async () => {
+  const context = worker();
+  const flags = await run(context, `[
+    isVerintPage('http://verint15sd.sp.securitasdirect.local/x'),
+    isVerintPage('https://verint15sd.sp.securitasdirect.2.local/x'),
+    isVerintPage('https://other.vsdpro.local/x'),
+    isVerintPage('https://other.example/x'),
+    isVerintPage('https://securitasdirect.local.evil.test/x'),
+  ]`);
+  assert.deepEqual(Array.from(flags), [true, true, true, false, false]);
+});
+
+test('si falla el service worker descarga desde la página y avisa del respaldo', async () => {
+  const context = worker(); playback(context);
+  const result = await run(context, `
+    (async () => {
+      getOps = async () => [];
+      fetchBuffer = async () => { throw new Error('CORS'); };
+      chrome.tabs.sendMessage = async (tabId, message, options) => {
+        sentOrders.push({tabId, message, options});
+        queueMicrotask(() => {
+          deliver({type:'verint-media-chunk', requestId:message.requestId, index:0, total:1,
+            mime:'audio/mp4', buffer:btoa('page-audio'), part:0, parts:1});
+          deliver({type:'verint-media-complete', requestId:message.requestId, total:1});
+        });
+        return {ok:true};
+      };
+      await event('selection');
+      await event('manifest');
+      await action('DOWNLOAD_ACTIVE');
+      return {text:await downloadArgs.blob.text(), ext:downloadArgs.extension,
+        orders:sentOrders.map(entry => [entry.message.type, entry.message.urls.join('|'), entry.options?.frameId]),
+        fallback:progress.some(item => item.fallback),
+        warning:progress.some(item => /página/.test(item.message || ''))};
+    })();
+  `);
+  assert.equal(result.text, 'page-audiopage-audio');
+  assert.equal(result.ext, '.mp4');
+  assert.deepEqual(Array.from(result.orders, entry => entry.join('|')), [
+    `verint-fetch-media|${verintUrl}streamer/demo/init.m4s|0`,
+    `verint-fetch-media|${verintUrl}streamer/demo/1.m4s|0`,
+  ]);
+  assert.equal(result.fallback, true);
+  assert.equal(result.warning, true);
+});
+
+test('detecta y descarga MP3 progresivo sin DASH', async () => {
+  const context = worker(); playback(context);
+  const result = await run(context, `
+    (async () => {
+      getOps = async () => [];
+      await media({streamId:'audio-mp3', mediaSequence:1, url:'https://cdn.unknown.example/audio.mp3',
+        kind:'progressive', mimeType:'audio/mpeg', source:'response'});
+      const summary = await getActiveMedia();
+      await action('DOWNLOAD_ACTIVE', 'audio-mp3');
+      return {status:summary.mediaStatus, method:summary.active.method, streamId:summary.active.streamId,
+        ext:downloadArgs.extension, fetches:mediaFetches, fallback:progress.some(item => item.fallback)};
+    })();
+  `);
+  assert.equal(result.status, 'ready');
+  assert.equal(result.method, 'MP3');
+  assert.equal(result.streamId, 'audio-mp3');
+  assert.equal(result.ext, '.mp3');
+  assert.equal(result.fetches, 1);
+  assert.equal(result.fallback, false);
+});
+
+test('detecta HLS, elige la variante de audio y concatena segmentos TS', async () => {
+  const context = worker();
+  const parsed = await run(context, `
+    (() => {
+      const master = ['#EXTM3U', '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="es",URI="audio/list.m3u8"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=1000,CODECS="avc1.4d401e"', 'video/list.m3u8'].join('\\n');
+      const media = ['#EXTM3U', '#EXT-X-TARGETDURATION:2', '#EXT-X-MAP:URI="init.mp4"',
+        '#EXTINF:2.0,', 'seg0.m4s', '#EXTINF:1.5,', 'seg1.m4s', '#EXT-X-ENDLIST'].join('\\n');
+      return {
+        master: parseHls(master, 'https://cdn.other/hls/master.m3u8').variantUrl,
+        fmp4: (() => { const value = parseHls(media, 'https://cdn.other/hls/list.m3u8'); return [value.initUrl, value.fragmentUrls.length, value.totalSeconds, hlsMimeType(value)]; })(),
+      };
+    })();
+  `);
+  assert.equal(parsed.master, 'https://cdn.other/hls/audio/list.m3u8');
+  assert.deepEqual(Array.from(parsed.fmp4), ['https://cdn.other/hls/init.mp4', 2, 3.5, 'audio/mp4']);
+
+  const context2 = worker(); playback(context2);
+  const result = await run(context2, `
+    (async () => {
+      getOps = async () => [];
+      const playlist = ['#EXTM3U', '#EXT-X-TARGETDURATION:2', '#EXTINF:2.0,', 'seg0.ts',
+        '#EXTINF:1.5,', 'seg1.ts', '#EXT-X-ENDLIST'].join('\\n');
+      fetchBuffer = async url => new Blob([String(url).split('/').pop()]).arrayBuffer();
+      await media({streamId:'hls-1', mediaSequence:1, url:'https://cdn.other/hls/list.m3u8', kind:'hls',
+        mimeType:'application/vnd.apple.mpegurl', playlistText:playlist, source:'response'});
+      const summary = await getActiveMedia();
+      await action('DOWNLOAD_ACTIVE', 'hls-1');
+      return {status:summary.mediaStatus, method:summary.active.method, fragments:summary.active.fragments,
+        seconds:summary.active.totalSeconds, ext:downloadArgs.extension, text:await downloadArgs.blob.text()};
+    })();
+  `);
+  assert.deepEqual({...result}, {status:'ready', method:'HLS', fragments:2, seconds:3.5, ext:'.ts', text:'seg0.tsseg1.ts'});
+});
+
+test('captura MediaSource y reconstruye el audio con su extensión', async () => {
+  const context = worker(); playback(context);
+  const result = await run(context, `
+    (async () => {
+      getOps = async () => [];
+      await media({streamId:'mse-1', mediaSequence:1, url:'blob:https://verint15sd.sp.securitasdirect.local/ms',
+        kind:'mse', mimeType:'audio/webm', source:'mse', captureId:'cap-1'});
+      const summary = await getActiveMedia();
+      chrome.tabs.sendMessage = async (tabId, message, options) => {
+        sentOrders.push({tabId, message, options});
+        queueMicrotask(() => {
+          deliver({type:'verint-mse-chunk', requestId:message.requestId, index:0, total:2,
+            mime:'audio/webm', buffer:btoa('captured-'), part:0, parts:1});
+          deliver({type:'verint-mse-chunk', requestId:message.requestId, index:1, total:2,
+            mime:'audio/webm', buffer:btoa('webm'), part:0, parts:1});
+          deliver({type:'verint-media-complete', requestId:message.requestId, total:2});
+        });
+        return {ok:true};
+      };
+      await action('DOWNLOAD_ACTIVE', 'mse-1');
+      return {status:summary.mediaStatus, method:summary.active.method, ext:downloadArgs.extension,
+        text:await downloadArgs.blob.text(), order:sentOrders[0].message.type,
+        captureId:sentOrders[0].message.captureId};
+    })();
+  `);
+  assert.deepEqual({...result}, {status:'ready', method:'MediaSource', ext:'.webm',
+    text:'captured-webm', order:'verint-capture-media', captureId:'cap-1'});
+});
+
+for (const change of ['respaldo', 'selección DASH']) {
+  test(`descarga DASH con un cambio de ${change} durante la extracción`, async () => {
+    const context = worker(); playback(context);
+    const operation = run(context, `
+      let startFetch, resumeFetch;
+      const fetchStarted = new Promise(resolve => { startFetch = resolve; });
+      const fetchPaused = new Promise(resolve => { resumeFetch = resolve; });
+      fetchBuffer = async url => {
+        if (url.endsWith('init.m4s')) { startFetch(); await fetchPaused; }
+        return new Blob([url.split('/').pop()]).arrayBuffer();
+      };
+      (async () => {
+        await event('selection');
+        await event('manifest');
+        await action('DOWNLOAD_ACTIVE');
+      })()
+    `);
+    await run(context, 'fetchStarted');
+    if (change === 'respaldo') {
+      await run(context, `media({streamId:'mse-fallback', mediaSequence:1, kind:'mse', captureId:'cap-new', mimeType:'audio/webm'})`);
+    } else {
+      await run(context, `event('selection', {selectionSequence:2}).then(() => event('manifest', {selectionSequence:2}))`);
+    }
+    run(context, 'resumeFetch()');
+    if (change === 'respaldo') {
+      await operation;
+      assert.equal(await run(context, 'downloadArgs.blob.text()'), 'init.m4s1.m4s');
+    } else {
+      await assert.rejects(operation, /selección del reproductor cambió/);
+      assert.equal(run(context, 'downloads'), 0);
+    }
+  });
+}
+
+test('si falla DASH usa la captura MediaSource como respaldo', async () => {
+  const context = worker(); playback(context);
+  const result = await run(context, `
+    (async () => {
+      getOps = async () => [];
+      await event('selection');
+      await event('manifest');
+      const summary = await getActiveMedia();
+      fetchBuffer = async () => {
+        await media({streamId:'mse-fallback', mediaSequence:1, url:'blob:https://verint15sd.sp.securitasdirect.local/ms2',
+          kind:'mse', mimeType:'audio/webm', source:'mse', captureId:'cap-fb'});
+        throw new Error('sin red');
+      };
+      chrome.tabs.sendMessage = async (tabId, message, options) => {
+        sentOrders.push({tabId, message, options});
+        queueMicrotask(() => {
+          if (message.type === 'verint-fetch-media') {
+            deliver({type:'verint-media-error', requestId:message.requestId, message:'CORS'});
+            return;
+          }
+          deliver({type:'verint-mse-chunk', requestId:message.requestId, index:0, total:1,
+            mime:'audio/webm', buffer:btoa('fallback-data'), part:0, parts:1});
+          deliver({type:'verint-media-complete', requestId:message.requestId, total:1});
+        });
+        return {ok:true};
+      };
+      await action('DOWNLOAD_ACTIVE');
+      return {method:summary.active.method, ext:downloadArgs.extension, text:await downloadArgs.blob.text(),
+        orders:sentOrders.map(entry => entry.message.type),
+        fallbackWarning:progress.some(item => item.fallback && /respaldo/i.test(item.message || ''))};
+    })();
+  `);
+  assert.equal(result.method, 'DASH');
+  assert.equal(result.ext, '.webm');
+  assert.equal(result.text, 'fallback-data');
+  assert.ok(Array.from(result.orders).includes('verint-fetch-media'));
+  assert.ok(Array.from(result.orders).includes('verint-capture-media'));
+  assert.equal(result.fallbackWarning, true);
+});
+
+test('un MediaStream sin URL se captura en tiempo real y se guarda como WebM', async () => {
+  const context = worker(); playback(context);
+  const result = await run(context, `
+    (async () => {
+      getOps = async () => [];
+      let streamIdUsed = null, started = false, stoppedKey = '';
+      chrome.tabCapture = {getMediaStreamId: async ({targetTabId}) => {
+        streamIdUsed = 'media-stream-' + targetTabId;
+        return streamIdUsed;
+      }};
+      offscreenMessage = async (type, fields) => {
+        if (type === 'START_CAPTURE') {
+          started = true;
+          queueMicrotask(() => deliver({type:'verint-media-ended', streamId:'stream-live'}));
+          return {ok:true};
+        }
+        if (type === 'STOP_CAPTURE') { stoppedKey = fields.key; return {ok:true, key:fields.key}; }
+      };
+      transact = async (store, mode) => {
+        if (store === 'temporary-downloads' && mode === 'readonly') return new Blob(['live-audio'], {type:'audio/webm'});
+      };
+      await media({streamId:'stream-live', mediaSequence:1, url:'', kind:'stream', mimeType:'audio/webm', source:'srcObject'});
+      const summary = await getActiveMedia();
+      await action('DOWNLOAD_ACTIVE', 'stream-live');
+      return {status:summary.mediaStatus, method:summary.active.method, streamIdUsed, started,
+        stoppedKey:Boolean(stoppedKey), ext:downloadArgs.extension, text:await downloadArgs.blob.text()};
+    })();
+  `);
+  assert.equal(result.status, 'ready');
+  assert.equal(result.method, 'Captura en tiempo real');
+  assert.equal(result.streamIdUsed, 'media-stream-1');
+  assert.equal(result.started, true);
+  assert.equal(result.stoppedKey, true);
+  assert.equal(result.ext, '.webm');
+  assert.equal(result.text, 'live-audio');
+});
+
+test('el respaldo con respuestas ya capturadas muestra su método en el progreso', async () => {
+  const context = worker(); playback(context);
+  const result = await run(context, `
+    (async () => {
+      getOps = async () => [];
+      fetchBuffer = async () => { throw new Error('CORS'); };
+      chrome.tabs.sendMessage = async (tabId, message) => {
+        queueMicrotask(() => {
+          deliver({type:'verint-media-chunk', requestId:message.requestId, index:0, total:1, mime:'audio/mp4',
+            buffer:btoa('cached'), cached:true, part:0, parts:1});
+          deliver({type:'verint-media-complete', requestId:message.requestId, total:1});
+        });
+        return {ok:true};
+      };
+      await event('selection');
+      await event('manifest');
+      await action('DOWNLOAD_ACTIVE');
+      return {text:await downloadArgs.blob.text(),
+        cache:progress.some(item => /respuestas del reproductor/.test(item.message || '')),
+        fallback:progress.some(item => item.fallback)};
+    })();
+  `);
+  assert.equal(result.text, 'cachedcached');
+  assert.equal(result.cache, true);
+  assert.equal(result.fallback, true);
+});
+
+test('descifra segmentos HLS AES-128 con la clave e IV indicados', async () => {
+  const context = worker();
+  const plain = await run(context, `
+    (async () => {
+      const key = crypto.getRandomValues(new Uint8Array(16));
+      const iv = crypto.getRandomValues(new Uint8Array(16));
+      const cryptoKey = await crypto.subtle.importKey('raw', key, {name:'AES-CBC'}, false, ['encrypt']);
+      const plain = new TextEncoder().encode('segment-plain');
+      const encrypted = await crypto.subtle.encrypt({name:'AES-CBC', iv}, cryptoKey, plain);
+      const decrypted = await decryptAes128Cbc(encrypted, key, iv);
+      return new TextDecoder().decode(decrypted);
+    })();
+  `);
+  assert.equal(plain, 'segment-plain');
 });
