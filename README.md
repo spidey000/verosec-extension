@@ -1,8 +1,8 @@
-# Verint Audio a Verosec 2.3.0
+# Verint Audio a Verosec 2.3.1
 
 ## Cargar la extensión en Chrome 120 o posterior
 
-1. Descarga `verosec-extension-2.3.0-chrome.zip` desde [Releases](https://github.com/spidey000/verosec-extension/releases) y descomprímelo.
+1. Descarga `verosec-extension-2.3.1-chrome.zip` desde [Releases](https://github.com/spidey000/verosec-extension/releases) y descomprímelo.
 2. Abre `chrome://extensions` y activa **Modo de desarrollador**.
 3. Pulsa **Cargar descomprimida** y selecciona la carpeta que contiene `manifest.json`.
 4. Recarga Verint y pulsa el icono de la extensión para abrir el panel.
