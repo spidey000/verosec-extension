@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Verint Audio a Verosec",
+  "version": "2.1.0",
+  "description": "Recupera llamadas de Verint, las encola en Verosec y muestra su seguimiento en un panel lateral.",
+  "permissions": ["activeTab", "scripting", "storage", "alarms", "offscreen", "sidePanel"],
+  "host_permissions": ["https://verint15sd.sp.securitasdirect.local/*", "https://verint15sd.sp.securitasdirect.2.local/*", "https://*.vsdpro.local/*", "https://verosec-dev.sites.gg0099.top/*"],
+  "background": {"service_worker": "background.js"},
+  "side_panel": {"default_path": "sidepanel.html"},
+  "action": {"default_title": "Abrir panel de Verosec"},
+  "content_scripts": [{"matches": ["https://verint15sd.sp.securitasdirect.local/*", "https://verint15sd.sp.securitasdirect.2.local/*"], "js": ["bridge.js"], "run_at": "document_start", "all_frames": true}],
+  "web_accessible_resources": [{"resources": ["page-hook.js"], "matches": ["https://verint15sd.sp.securitasdirect.local/*", "https://verint15sd.sp.securitasdirect.2.local/*"]}]
+}

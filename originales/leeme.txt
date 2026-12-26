@@ -1,0 +1,11 @@
+VERINT AUDIO A VEROSEC v2.1
+
+1. Crea una carpeta con todos los archivos.
+2. Abre chrome://extensions y activa Modo de desarrollador.
+3. Pulsa Cargar descomprimida y selecciona la carpeta.
+4. Recarga Verint y abre una llamada.
+5. Pulsa el icono de la extensión.
+6. Selecciona Llamada previa y pulsa Extraer y encolar llamada.
+
+Puedes preparar varias llamadas sin esperar a que termine la evaluación anterior.
+El panel muestra En curso, Mis llamadas e Histórico.
