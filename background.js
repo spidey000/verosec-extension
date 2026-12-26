@@ -3,7 +3,11 @@ const DB_NAME='verosec-extension',STORE='operations',DOWNLOADS='temporary-downlo
 const ACTIVE=new Set(['uploaded','transcribing','transcribed','evaluating','queued','pending']);
 const busyTabs=new Set(), panels=new Set(), playerEvents=new Map();
 let dbPromise=null,pollTimer=null,pollInFlight=false,uploadRunning=false,offscreenCreating=null;
-chrome.sidePanel.setPanelBehavior({openPanelOnActionClick:true}).catch(()=>{});chrome.alarms.create('verosec-poll',{periodInMinutes:0.5});
+chrome.sidePanel.setPanelBehavior({openPanelOnActionClick:false}).catch(() => {});
+chrome.action.onClicked.addListener(tab => {
+  chrome.sidePanel.open({windowId:tab.windowId}).catch(error => console.warn('No se pudo abrir el panel:', error.message));
+});
+chrome.alarms.create('verosec-poll',{periodInMinutes:0.5});
 function openDb() {
   if (!dbPromise) dbPromise = new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, 2);
@@ -64,7 +68,10 @@ function stripOp(op) {
   return {...rest, canDownload:Boolean(audioBlob || (op.evaluationId && op.state !== 'withdrawn')),
     canRetry:op.state === 'error' && !op.evaluationId && !op.uncertain && Boolean(audioBlob)};
 }
-function streamIdFromUrl(url) { return String(url).match(/\/streamer\/([^/?#]+)/i)?.[1] || ''; }
+function streamIdFromUrl(url) {
+  try { return new URL(url).pathname.match(/\/streamer\/([^/]+)\//i)?.[1] || ''; }
+  catch { return ''; }
+}
 function attr(source, name) {
   return source?.match(new RegExp(`\\s${name}\\s*=\\s*(["'])(.*?)\\1`, 'i'))?.[2] || '';
 }
@@ -145,18 +152,20 @@ function broadcast(message) { chrome.runtime.sendMessage(message).catch(() => {}
 function sendProgress({tabId,streamId,environment}, progress) {
   broadcast({type:'UPLOAD_PROGRESS', tabId, streamId, environment, ...progress});
 }
+function isAllowedMediaUrl(url) {
+  try {
+    const target = new URL(url);
+    const host = target.hostname;
+    return target.protocol === 'https:' && !target.port && !target.username && !target.password &&
+      (PLAYER_ORIGINS.has(target.origin) || host === 'vsdpro.local' || host.endsWith('.vsdpro.local'));
+  } catch { return false; }
+}
+
 async function fetchBuffer(url, authorization) {
-  const target = new URL(url);
-  const host = target.hostname;
-  if (target.protocol !== 'https:' || target.port || target.username || target.password ||
-      !(host === 'verint15sd.sp.securitasdirect.local' ||
-        host === 'verint15sd.sp.securitasdirect.2.local' ||
-        host === 'vsdpro.local' || host.endsWith('.vsdpro.local'))) {
-    throw new Error('Origen de audio no permitido.');
-  }
+  if (!isAllowedMediaUrl(url)) throw new Error('Origen de audio no permitido.');
   for (let attempt = 0; ; attempt++) {
     try {
-      const response = await fetch(target, {
+      const response = await fetch(url, {
         headers: authorization ? {Authorization: authorization} : {},
         credentials: 'omit',
         cache: 'no-store',
@@ -246,8 +255,18 @@ async function uploadOperation(op) {
   return keyed ? retryLater(op, message) : uncertain();
 }
 async function processUploads(){if(uploadRunning)return;uploadRunning=true;try{while(true){const ops=(await getOps()).filter(o=>['prepared','uploading'].includes(o.state)).sort((a,b)=>a.createdAt-b.createdAt);if(!ops.length)break;const now=Date.now(),op=ops.find(o=>!o.nextRetryAt||o.nextRetryAt<=now);if(!op){const next=Math.min(...ops.map(o=>o.nextRetryAt||now));setTimeout(processUploads,Math.max(1000,next-now));break;}await uploadOperation(op);}}finally{uploadRunning=false;}}
+function isVerintPage(url) {
+  try { return PLAYER_ORIGINS.has(new URL(url).origin); }
+  catch { return false; }
+}
+
+async function activeVerintTab() {
+  const [tab] = await chrome.tabs.query({active:true, lastFocusedWindow:true});
+  return tab?.id != null && isVerintPage(tab.url) ? tab : null;
+}
+
 async function confirmedCall(tabId, streamId) {
-  const [active] = await chrome.tabs.query({active:true, lastFocusedWindow:true});
+  const active = await activeVerintTab();
   const state = active?.id === tabId ? await getTabState(tabId) : null;
   if (!state?.plan || state.plan.streamId !== streamId) {
     throw new Error('La llamada activa cambió. Confirma la llamada que muestra el panel.');
@@ -301,10 +320,20 @@ function reportExisting(selection, op) {
   sendProgress(selection, {stage:'done', percent:100, message:op.evaluationId ?
     `Esta llamada ya está en Verosec (#${op.evaluationId}).` : 'Esta llamada ya está en la cola de subida.'});
 }
-async function getActiveSummary(){const[tab]=await chrome.tabs.query({active:true,lastFocusedWindow:true});if(!tab?.id)return null;const s=await getTabState(tab.id);if(!s?.plan)return null;const m=s.metadata||{};return{tabId:tab.id,streamId:s.plan.streamId,fragments:s.plan.fragmentUrls.length,totalSeconds:s.plan.totalSeconds,suggestedName:automaticName(m),phone:m.phone||'',callDate:m.callDate||''};}
+async function getActiveMedia() {
+  const tab = await activeVerintTab();
+  if (!tab) return {active:null, mediaStatus:'outside'};
+  const state = await getTabState(tab.id);
+  if (!state?.plan) return {active:null, mediaStatus:state?.mediaStatus ?? 'not-connected'};
+  const {plan, metadata} = state;
+  return {mediaStatus:'ready', active:{
+    tabId:tab.id, streamId:plan.streamId, fragments:plan.fragmentUrls.length, totalSeconds:plan.totalSeconds,
+    suggestedName:automaticName(metadata), phone:metadata?.phone || '', callDate:metadata?.callDate || '',
+  }};
+}
 async function getState(environment) {
   const ops = (await getOps()).filter(op => operationEnvironment(op) === environment);
-  return {active:await getActiveSummary(), operations:ops.map(stripOp).sort((a,b) => b.createdAt-a.createdAt)};
+  return {...await getActiveMedia(), operations:ops.map(stripOp).sort((a,b) => b.createdAt-a.createdAt)};
 }
 
 function needsPolling(op) {
@@ -509,17 +538,37 @@ async function panelAction(message) {
 async function recordPlayerEvent(message, {tab:{id:tabId}, documentId}) {
   const state = await getTabState(tabId);
   const {type, streamId, selectionSequence, url, text, authorization} = message;
+  if (type === 'verint-ready') {
+    if (!state) {
+      await setTabState(tabId, {mediaStatus:'waiting'});
+      broadcast({type:'ACTIVE_UPDATED'});
+    }
+    return;
+  }
   if (typeof streamId !== 'string' || !Number.isSafeInteger(selectionSequence) || selectionSequence < 1) return;
   if (type === 'verint-selection') {
     if (streamIdFromUrl(url) !== streamId ||
         (state?.documentId === documentId && state.selectionSequence >= selectionSequence)) return;
-    await setTabState(tabId, {documentId, selectionSequence, streamId});
+    await setTabState(tabId, {documentId, selectionSequence, streamId, mediaStatus:streamId ? 'loading' : 'unsupported'});
     broadcast({type:'ACTIVE_UPDATED'});
     return;
   }
   if (!streamId || state?.documentId !== documentId || state.selectionSequence !== selectionSequence || state.streamId !== streamId) return;
-  if (type === 'verint-manifest' && streamIdFromUrl(url) === streamId && typeof text === 'string') {
-    state.plan = parseDash(text, url, authorization || state.authorization);
+  if (type === 'verint-manifest-error' && message.reason === 'unreadable') {
+    delete state.plan;
+    delete state.authorization;
+    state.mediaStatus = 'unreadable';
+  } else if (type === 'verint-manifest' && streamIdFromUrl(url) === streamId && typeof text === 'string') {
+    delete state.plan;
+    try {
+      const plan = parseDash(text, url, authorization || state.authorization);
+      if (isAllowedMediaUrl(plan.initUrl) && plan.fragmentUrls.every(isAllowedMediaUrl)) {
+        state.plan = plan;
+        state.mediaStatus = 'ready';
+      } else {
+        state.mediaStatus = 'blocked-source';
+      }
+    } catch { state.mediaStatus = 'unsupported'; }
     delete state.authorization;
   } else if (type === 'verint-auth' && streamIdFromUrl(url) === streamId && typeof authorization === 'string') {
     if (state.plan) state.plan.authorization = authorization;
@@ -528,7 +577,7 @@ async function recordPlayerEvent(message, {tab:{id:tabId}, documentId}) {
     state.metadata = extractMetadata(text);
   } else return;
   await setTabState(tabId, state);
-  if (type !== 'verint-auth' && state.plan) broadcast({type:'ACTIVE_UPDATED'});
+  if (type !== 'verint-auth') broadcast({type:'ACTIVE_UPDATED'});
 }
 function serializePlayerEvent(tabId, callback) {
   const next = (playerEvents.get(tabId) || Promise.resolve()).then(callback).catch(error =>
@@ -539,7 +588,7 @@ function serializePlayerEvent(tabId, callback) {
 const PLAYER_ORIGINS = new Set([
   'https://verint15sd.sp.securitasdirect.local', 'https://verint15sd.sp.securitasdirect.2.local',
 ]);
-const PLAYER_MESSAGES = new Set(['verint-selection','verint-manifest','verint-auth','verint-metadata']);
+const PLAYER_MESSAGES = new Set(['verint-ready','verint-selection','verint-manifest','verint-manifest-error','verint-auth','verint-metadata']);
 
 chrome.runtime.onMessage.addListener((message,sender,sendResponse) => {
   if (!message || message.target === 'offscreen') return;
@@ -547,7 +596,8 @@ chrome.runtime.onMessage.addListener((message,sender,sendResponse) => {
     panelAction(message).then(sendResponse, error => sendResponse({error:error.message}));
     return true;
   }
-  if (sender.tab?.id != null && sender.documentId && PLAYER_ORIGINS.has(sender.origin) && PLAYER_MESSAGES.has(message.type)) {
+  if (sender.tab?.id != null && isVerintPage(sender.tab.url) && sender.documentId &&
+      PLAYER_ORIGINS.has(sender.origin) && PLAYER_MESSAGES.has(message.type)) {
     serializePlayerEvent(sender.tab.id, () => recordPlayerEvent(message, sender));
   }
 });
@@ -576,6 +626,7 @@ function clearPlayer(id) {
   });
 }
 chrome.tabs.onRemoved.addListener(clearPlayer);
+chrome.tabs.onActivated.addListener(() => broadcast({type:'ACTIVE_UPDATED'}));
 chrome.tabs.onUpdated.addListener((id, change) => { if (change.status === 'loading') clearPlayer(id); });
 chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === 'verosec-poll') { resumePolling(); processUploads(); } });
 chrome.runtime.onInstalled.addListener(() => { processUploads(); resumePolling(); });

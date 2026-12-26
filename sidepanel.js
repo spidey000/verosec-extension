@@ -176,13 +176,23 @@ async function refreshState() {
   } catch {}
 }
 
+const mediaMessages = {
+  outside:'Abre la pestaña de Verint.',
+  'not-connected':'Sin conexión con el reproductor. Recarga Verint y vuelve a abrir la llamada.',
+  waiting:'Reproductor conectado. Abre o reproduce una llamada.',
+  loading:'Leyendo manifiesto…',
+  unreadable:'No se pudo leer la respuesta de audio.',
+  unsupported:'Formato de audio no compatible.',
+  'blocked-source':'Audio detectado. Verint no ofrece una dirección HTTPS permitida para descargarlo.',
+};
+
 function renderActive() {
   const active = state.active, text = $('active-text'), job = callJobs.get(active?.tabId);
   $('extract-btn').disabled = !active || Boolean(job);
   $('download-btn').disabled = !active || Boolean(job);
   $('previous-call').disabled = !active || Boolean(job);
   if (!active) {
-    text.textContent = 'Abre una llamada en Verint y espera a que cargue el reproductor.';
+    text.textContent = mediaMessages[state.mediaStatus] ?? mediaMessages.outside;
     return;
   }
   const seconds = Math.round(active.totalSeconds || 0);

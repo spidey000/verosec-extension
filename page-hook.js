@@ -122,16 +122,23 @@
     if (request.kind !== 'metadata') {
       if (!request.streamId || request.selectionSequence !== selectionSequence ||
           request.streamId !== selection?.streamId) return;
-      if (authorization) send({type:'verint-auth', url:request.url, authorization, selectionSequence});
-      if (request.kind !== 'manifest') return;
+      if (request.kind !== 'manifest') {
+        if (authorization) send({type:'verint-auth', url:request.url, authorization, streamId:request.streamId, selectionSequence});
+        return;
+      }
     } else if (request.selectionGroup < selectionGroup - 1) {
       return;
     }
-    if (status < 200 || status >= 300) return;
+    const unreadable = () => {
+      if (request.kind === 'manifest' && request === selection) {
+        send({type:'verint-manifest-error', streamId:request.streamId, selectionSequence, reason:'unreadable'});
+      }
+    };
+    if (status < 200 || status >= 300) { unreadable(); return; }
     let body;
-    try { body = readBody(); } catch { return; }
+    try { body = readBody(); } catch { unreadable(); return; }
     Promise.resolve(body).then(text => {
-      if (!text) return;
+      if (!text?.trim()) { unreadable(); return; }
       if (request.kind === 'metadata') {
         captureMetadata(request, text);
       } else if (request === selection) {
@@ -142,13 +149,19 @@
         selection.hasManifest = true;
         if (selection.metadata) sendMetadata(selection.metadata);
       }
-    }).catch(() => {});
+    }).catch(unreadable);
   }
 
-  function xhrText(xhr) {
-    if (!xhr.responseType || xhr.responseType === 'text') return xhr.responseText;
-    if (xhr.responseType === 'json') return JSON.stringify(xhr.response);
-    if (xhr.responseXML) return new XMLSerializer().serializeToString(xhr.responseXML);
+  function xhrText(xhr, manifest) {
+    const type = xhr.responseType;
+    if (!type || type === 'text') {
+      if (xhr.responseText) return xhr.responseText;
+      return xhr.responseXML ? new XMLSerializer().serializeToString(xhr.responseXML) : '';
+    }
+    if (type === 'json') return JSON.stringify(xhr.response);
+    if (type === 'document' && xhr.responseXML) return new XMLSerializer().serializeToString(xhr.responseXML);
+    if (manifest && type === 'arraybuffer' && xhr.response) return new TextDecoder().decode(xhr.response);
+    if (manifest && type === 'blob') return xhr.response?.text();
     return '';
   }
 
@@ -183,7 +196,7 @@
     target.onLoadEnd = () => {
       if (xhrRequests.get(this) !== target || this.readyState !== XMLHttpRequest.DONE) return;
       this.removeEventListener('loadend', target.onLoadEnd);
-      capture(request, authorization, this.status, () => xhrText(this));
+      capture(request, authorization, this.status, () => xhrText(this, request.kind === 'manifest'));
     };
     this.addEventListener('loadend', target.onLoadEnd);
     try {
@@ -191,6 +204,7 @@
     } catch (error) {
       this.removeEventListener('loadend', target.onLoadEnd);
       target.onLoadEnd = null;
+      capture(request, authorization, 0);
       throw error;
     }
   };
@@ -206,19 +220,25 @@
       } catch {}
     }
     const request = target && startRequest(target);
-    const response = await originalFetch.apply(this, arguments);
-    if (request) capture(request, authorization, response.status, () => response.clone().text());
-    return response;
+    try {
+      const response = await originalFetch.apply(this, arguments);
+      if (request) capture(request, authorization, response.status, () => response.clone().text());
+      return response;
+    } catch (error) {
+      if (request) capture(request, authorization, 0);
+      throw error;
+    }
   };
 
+  const ready = () => window.postMessage({source:'verint-audio-exporter', type:'ready'}, location.origin);
   window.addEventListener('message', event => {
     if (port || event.source !== window || event.origin !== location.origin ||
-        event.data?.source !== 'verint-audio-bridge' || event.data.type !== 'port' || !event.ports[0]) {
-      return;
-    }
+        event.data?.source !== 'verint-audio-bridge') return;
+    if (event.data.type === 'probe') { ready(); return; }
+    if (event.data.type !== 'port' || !event.ports[0]) return;
     port = event.ports[0];
     for (const item of pendingMessages) port.postMessage(item);
     pendingMessages.length = 0;
   });
-  window.postMessage({source:'verint-audio-exporter', type:'ready'}, '*');
+  ready();
 })();

@@ -7,6 +7,7 @@ const {setImmediate: flush} = require('node:timers/promises');
 const {runInNewContext} = require('node:vm');
 
 const source = readFileSync(join(__dirname, '../page-hook.js'), 'utf8');
+const bridge = readFileSync(join(__dirname, '../bridge.js'), 'utf8');
 const location = new URL('https://player.test/');
 const metadataUrl = '/p-impl/packages/playback/GetMedia';
 const manifestUrl = id => `https://media.test/streamer/${id}/manifest.mpd`;
@@ -21,40 +22,82 @@ function deferred() {
   return {promise, resolve};
 }
 
-function player() {
+function player(scripts = [source]) {
   const messages = [];
   const requests = new Map();
-  let receiveMessage;
+  const listeners = [];
+  let channels = 0;
+  let transfers = 0;
   const window = {
     fetch(url) {
       const response = deferred();
       requests.set(url, response.resolve);
       return response.promise;
     },
-    addEventListener(type, handler) { receiveMessage = handler; },
-    postMessage() {},
+    addEventListener(type, handler) {
+      assert.equal(type, 'message');
+      listeners.push(handler);
+    },
+    postMessage(data, origin, ports = []) {
+      assert.equal(origin, location.origin);
+      transfers += ports.length;
+      queueMicrotask(() => {
+        for (const listener of listeners) listener({source:window, origin, data, ports});
+      });
+    },
   };
   class MockXHR extends EventTarget {
     static DONE = 4;
     open() { this.readyState = 1; }
     send() {}
     setRequestHeader() {}
-    finish(text) {
+    finish(text, status = 200) {
       this.readyState = MockXHR.DONE;
-      this.status = 200;
-      this.responseText = text;
+      this.status = status;
+      const type = this.responseType;
+      this.responseText = !type || type === 'text' ? text : '';
+      this.responseXML = type === 'document' ? {text} : null;
+      this.response = type === 'arraybuffer' ? new TextEncoder().encode(text).buffer :
+        type === 'blob' ? new Blob([text]) : type === 'document' ? this.responseXML : text;
       this.dispatchEvent(new Event('loadend'));
     }
   }
-  runInNewContext(source, {window, location, XMLHttpRequest:MockXHR, URL, Request, Headers});
-  receiveMessage({
-    source:window, origin:location.origin,
-    data:{source:'verint-audio-bridge', type:'port'},
-    ports:[{postMessage: message => messages.push(message)}],
-  });
+  class MessageChannel {
+    constructor() {
+      channels++;
+      this.port1 = {};
+      this.port2 = {postMessage: data => queueMicrotask(() => this.port1.onmessage({data}))};
+    }
+  }
+  class XMLSerializer {
+    serializeToString(document) { return document.text; }
+  }
+  const context = {
+    window, location, XMLHttpRequest:MockXHR, URL, Request, Headers, TextDecoder, Blob, XMLSerializer, MessageChannel,
+    chrome:{runtime:{sendMessage:async message => { messages.push(message); }}},
+  };
+  if (scripts.length === 1) {
+    runInNewContext(source, context);
+    listeners[0]({
+      source:window, origin:location.origin, data:{source:'verint-audio-bridge', type:'port'},
+      ports:[{postMessage: message => messages.push(message)}],
+    });
+  }
   return {
     messages,
     XHR:MockXHR,
+    async install() {
+      for (const script of scripts) {
+        runInNewContext(script, context);
+        // Deliver the first script's greeting before the second has a listener.
+        await flush();
+      }
+    },
+    repeatHandshake() {
+      window.postMessage({source:'verint-audio-bridge', type:'probe'}, location.origin);
+      window.postMessage({source:'verint-audio-exporter', type:'ready'}, location.origin);
+    },
+    connection() { return {channels, transfers}; },
     request(url) {
       const result = window.fetch(url);
       const resolve = requests.get(url);
@@ -67,6 +110,58 @@ function player() {
       return messages.map(({type, streamId, selectionSequence}) => [type, streamId, selectionSequence]);
     },
   };
+}
+
+const xml = '<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period/></MPD>';
+
+for (const responseType of ['', 'text', 'document', 'blob', 'arraybuffer']) {
+  test(`XHR ${responseType || 'default'} preserves the original MPD`, async () => {
+    const hook = player();
+    const xhr = new hook.XHR();
+    xhr.open('GET', manifestUrl('call'));
+    xhr.responseType = responseType;
+    xhr.send();
+    xhr.finish(xml);
+    await flush();
+    assert.deepEqual(hook.events(), [
+      ['verint-selection', 'call', 1], ['verint-manifest', 'call', 1],
+    ]);
+    assert.equal(hook.messages.at(-1).text, xml);
+  });
+}
+
+for (const [label, body, status] of [['empty', '', 200], ['forbidden', xml, 403]]) {
+  test(`XHR ${label} manifest reports an unreadable selection without body or authorization`, async () => {
+    const hook = player();
+    const xhr = new hook.XHR();
+    xhr.open('GET', manifestUrl('call'));
+    xhr.responseType = 'blob';
+    xhr.setRequestHeader('Authorization', 'synthetic');
+    xhr.send();
+    xhr.finish(body, status);
+    await flush();
+    assert.deepEqual(hook.events(), [
+      ['verint-selection', 'call', 1], ['verint-manifest-error', 'call', 1],
+    ]);
+    for (const event of hook.messages) {
+      assert.equal('authorization' in event || 'text' in event, false);
+    }
+    assert.equal(hook.messages.at(-1).reason, 'unreadable');
+  });
+}
+
+for (const [first, scripts] of [['hook', [source, bridge]], ['bridge', [bridge, source]]]) {
+  test(`the ${first} may install first without duplicate connections or selections`, async () => {
+    const hook = player(scripts);
+    await hook.install();
+    hook.repeatHandshake();
+    hook.request(manifestUrl('call'));
+    await flush();
+    assert.deepEqual(hook.connection(), {channels:1, transfers:1});
+    assert.deepEqual(hook.events(), [
+      ['verint-ready', undefined, undefined], ['verint-selection', 'call', 1],
+    ]);
+  });
 }
 
 test('a delayed manifest body cannot restore a previous selection', async () => {

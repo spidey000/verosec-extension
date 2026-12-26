@@ -19,6 +19,8 @@ Para guardar el audio sin enviarlo, pulsa **Descargar MP4** en la llamada activa
 
 **Mis llamadas** e **Histórico** muestran solo el entorno seleccionado. El histórico compartido se carga al abrir la pestaña y muestra las últimas 50 evaluaciones; las API actuales no ofrecen cursor. Dev muestra la posición y, cuando el servidor la ofrece, la espera estimada. Una estimación vencida no significa que la evaluación haya terminado. Si Producción no confirma una subida, comprueba el histórico antes de repetirla: la extensión no reenvía automáticamente las subidas con resultado incierto.
 
+El panel solo detecta audio en las dos páginas Verint autorizadas. Si no se conecta con el reproductor, recarga Verint y vuelve a abrir la llamada. Si detecta audio pero no ofrece una dirección HTTPS permitida, pide a TI habilitar HTTPS para los fragmentos o facilitar la exportación oficial. La extensión no descarga fragmentos por HTTP.
+
 No uses llamadas reales sin autorización para exportarlas y enviarlas. La subida a Dev se verificó con audio sintético; todavía no se ha probado la descarga completa desde una sesión real de Verint.
 
 ## Pruebas

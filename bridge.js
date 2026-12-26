@@ -1,5 +1,5 @@
 (() => {
-  const allowedTypes = new Set(['verint-selection', 'verint-manifest', 'verint-auth', 'verint-metadata']);
+  const allowedTypes = new Set(['verint-selection', 'verint-manifest', 'verint-manifest-error', 'verint-auth', 'verint-metadata']);
   let port = null;
   window.addEventListener('message', event => {
     if (event.source !== window || event.origin !== location.origin) return;
@@ -12,10 +12,8 @@
       if (!allowedTypes.has(data?.type)) return;
       chrome.runtime.sendMessage(data).catch(() => {});
     };
+    chrome.runtime.sendMessage({type:'verint-ready'}).catch(() => {});
     window.postMessage({source:'verint-audio-bridge',type:'port'}, location.origin, [channel.port2]);
   });
-  const script = document.createElement('script');
-  script.src = chrome.runtime.getURL('page-hook.js');
-  script.onload = () => script.remove();
-  (document.head || document.documentElement).appendChild(script);
+  window.postMessage({source:'verint-audio-bridge',type:'probe'}, location.origin);
 })();

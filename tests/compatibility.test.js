@@ -7,12 +7,13 @@ const crypto = require('node:crypto');
 
 const read = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
 const listener = {addListener() {}};
+const verintUrl = 'https://verint15sd.sp.securitasdirect.local/';
 function worker() {
-  const context = vm.createContext({crypto, Blob, FormData, AbortController, URL, URLSearchParams, console,
+  const context = vm.createContext({crypto, Blob, TextDecoder, FormData, AbortController, URL, URLSearchParams, console, verintUrl,
     setTimeout() {}, clearTimeout() {}, importScripts() {}, chrome:{
-      sidePanel:{setPanelBehavior:async () => {}}, alarms:{create() {},onAlarm:listener},
-      runtime:{onMessage:listener,onConnect:listener,onInstalled:listener,onStartup:listener},
-      downloads:{onChanged:listener}, tabs:{onRemoved:listener,onUpdated:listener},
+      sidePanel:{setPanelBehavior:async () => {}}, action:{onClicked:listener}, alarms:{create() {},onAlarm:listener},
+      runtime:{onMessage:{addListener(fn) { context.onMessage = fn; }},onConnect:listener,onInstalled:listener,onStartup:listener},
+      downloads:{onChanged:listener}, tabs:{onRemoved:listener,onUpdated:listener,onActivated:listener},
     }});
   vm.runInContext(`${read('environments.js')}\n${read('background.js').replace(/\nprocessUploads\(\);\nresumePolling\(\);\s*$/, '')}\n`, context);
   return context;
@@ -25,7 +26,7 @@ function extraction(context) {
     const started = new Promise(resolve => { preparing = resolve; });
     const audio = new Promise(resolve => { release = resolve; });
     selectedEnvironment = async () => target;
-    chrome.tabs.query = async () => [{id:activeTab}];
+    chrome.tabs.query = async () => [{id:activeTab,url:verintUrl}];
     getTabState = async () => ({plan:{streamId:activeStream}, metadata:{callDate:'20260320-010203',phone:'600001000'}});
     getOps = async () => saved;
     insertOperation = async op => { saved.push(op); return null; };
@@ -156,4 +157,107 @@ test('DASH toma la pista de audio y resuelve el fin de una repetición con el si
   assert.equal(new URL(plan.initUrl).pathname, '/streamer/test/audio-init.m4s');
   assert.deepEqual(Array.from(plan.fragmentUrls, url => new URL(url).pathname.split('/').pop()),
     ['00003-0.m4s','00004-2.m4s','00005-4.m4s']);
+});
+
+function playback(context) {
+  run(context, `
+    let current, tabUrl=verintUrl, mediaFetches=0, uploads=0, manualNames=0, downloads=0;
+    const url = verintUrl + 'streamer/demo/manifest.mpd';
+    const mpd = '<MPD mediaPresentationDuration="PT1S"><Period><AdaptationSet contentType="audio">' +
+      '<Representation id="audio"><SegmentTemplate duration="1" initialization="init.m4s" media="$Number$.m4s"/>' +
+      '</Representation></AdaptationSet></Period></MPD>';
+    chrome.tabs.query = async () => [{id:1,url:tabUrl}];
+    chrome.runtime.getURL = file => 'chrome-extension://test/' + file;
+    chrome.scripting = {executeScript:async () => { manualNames++; return [{result:'nombre manual'}]; }};
+    getTabState = async () => current;
+    setTabState = async (_, value) => { current = value; };
+    broadcast = sendProgress = () => {};
+    getOps = async () => [{uploadKey:'queued',environment:'dev',state:'prepared',createdAt:1}];
+    selectedEnvironment = async () => 'dev';
+    processUploads = async () => { uploads++; };
+    downloadLocal = async () => { downloads++; };
+    globalThis.fetch = async () => { mediaFetches++; return {ok:true,arrayBuffer:async () => new ArrayBuffer(1)}; };
+    const sender = () => ({tab:{id:1,url:tabUrl},origin:new URL(verintUrl).origin,documentId:'player'});
+    const event = async (type, options) => {
+      onMessage({type:'verint-'+type, streamId:'demo', selectionSequence:1, url, text:mpd,...options}, sender());
+      await playerEvents.get(1);
+    };
+    const action = type => panelAction({type,environment:'dev',tabId:1,streamId:'demo'});
+  `);
+}
+
+test('la extensión solo captura en Verint, incluso si un iframe válido está en otra web', async () => {
+  const manifest = JSON.parse(read('manifest.json'));
+  for (const script of manifest.content_scripts) {
+    assert.deepEqual(script.matches, [verintUrl + '*', verintUrl.replace('.local', '.2.local') + '*']);
+    assert.equal(script.run_at, 'document_start');
+    assert.equal(script.all_frames, true);
+  }
+  assert.deepEqual(manifest.content_scripts.map(script => script.world), ['MAIN', 'ISOLATED']);
+
+  const context = worker(); playback(context);
+  await run(context, `
+    (async () => {
+      tabUrl='https://other.example/';
+      await event('ready');
+      await event('selection');
+      await event('manifest');
+    })();
+  `);
+  assert.equal(run(context, 'current'), undefined);
+  await run(context, `
+    (async () => {
+      tabUrl=verintUrl;
+      await event('selection');
+      await event('manifest');
+      tabUrl='https://other.example/';
+      await event('selection',{selectionSequence:2});
+    })();
+  `);
+  assert.equal(run(context, 'current.selectionSequence'), 1);
+  const state = await run(context, `getState('dev')`);
+  assert.equal(state.mediaStatus, 'outside');
+  assert.equal(state.active, null);
+  assert.equal(state.operations[0].uploadKey, 'queued');
+  await assert.rejects(run(context, `action('EXTRACT_ACTIVE')`), /cambió/);
+  await assert.rejects(run(context, `action('DOWNLOAD_ACTIVE')`), /cambió/);
+  assert.equal(run(context, 'mediaFetches + uploads + downloads'), 0);
+});
+
+test('el diagnóstico distingue conexión, DASH ilegible, formato y transporte', async () => {
+  const context = worker(); playback(context);
+  const status = async expected => assert.equal((await run(context, 'getActiveMedia()')).mediaStatus, expected);
+  await status('not-connected');
+  await run(context, `event('ready')`);
+  await status('waiting');
+  await run(context, `event('selection')`);
+  await status('loading');
+  await run(context, `event('ready')`);
+  await status('loading');
+  await run(context, `event('manifest-error',{reason:'unreadable'})`);
+  await status('unreadable');
+  await run(context, `event('manifest',{text:'<MPD/>'})`);
+  await status('unsupported');
+  await run(context, `event('manifest',{text:mpd.replace('media="','media="http://test.vsdpro.local/')})`);
+  await status('blocked-source');
+  await assert.rejects(run(context, `action('EXTRACT_ACTIVE')`), /cambió/);
+  await assert.rejects(run(context, `action('DOWNLOAD_ACTIVE')`), /cambió/);
+  assert.equal(run(context, 'mediaFetches + uploads + downloads'), 0);
+  await run(context, `event('manifest',{url:url.replace('https:', 'http:')})`);
+  await status('blocked-source');
+
+  await run(context, `event('manifest')`);
+  const summary = await run(context, 'getActiveMedia()');
+  assert.equal(summary.active.suggestedName, '');
+  assert.equal(summary.active.fragments, 1);
+  await run(context, `action('DOWNLOAD_ACTIVE')`);
+  assert.equal(run(context, 'manualNames'), 1);
+  assert.equal(run(context, 'mediaFetches'), 2);
+  assert.equal(run(context, 'downloads'), 1);
+  assert.equal(run(context, 'uploads'), 0);
+
+  await run(context, `event('selection',{selectionSequence:2,streamId:'',url:verintUrl+'manifest.mpd'})`);
+  await status('unsupported');
+  await run(context, `event('manifest')`);
+  await status('unsupported');
 });

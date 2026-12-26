@@ -9,6 +9,8 @@
   "background": {"service_worker": "background.js"},
   "side_panel": {"default_path": "sidepanel.html"},
   "action": {"default_title": "Abrir panel de Verosec"},
-  "content_scripts": [{"matches": ["https://verint15sd.sp.securitasdirect.local/*", "https://verint15sd.sp.securitasdirect.2.local/*"], "js": ["bridge.js"], "run_at": "document_start", "all_frames": true}],
-  "web_accessible_resources": [{"resources": ["page-hook.js"], "matches": ["https://verint15sd.sp.securitasdirect.local/*", "https://verint15sd.sp.securitasdirect.2.local/*"]}]
+  "content_scripts": [
+    {"matches": ["https://verint15sd.sp.securitasdirect.local/*", "https://verint15sd.sp.securitasdirect.2.local/*"], "js": ["page-hook.js"], "world": "MAIN", "run_at": "document_start", "all_frames": true},
+    {"matches": ["https://verint15sd.sp.securitasdirect.local/*", "https://verint15sd.sp.securitasdirect.2.local/*"], "js": ["bridge.js"], "world": "ISOLATED", "run_at": "document_start", "all_frames": true}
+  ]
 }
