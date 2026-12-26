@@ -497,6 +497,36 @@ test('si el fetch en la página falla por CORS usa la respuesta ya capturada', a
   assert.equal(failed, undefined);
 });
 
+for (const [label, capturedUrl, requestedUrl, status] of [
+  ['query', 'https://cdn.other/audio.mp3?call=1', 'https://cdn.other/audio.mp3?call=2', 200],
+  ['puerto', 'https://cdn.other/audio.mp3', 'https://cdn.other:8443/audio.mp3', 200],
+  ['esquema', 'https://cdn.other/audio.mp3', 'http://cdn.other/audio.mp3', 200],
+  ['respuesta parcial', 'https://cdn.other/audio.mp3', 'https://cdn.other/audio.mp3', 206],
+  ['respuesta tardía', 'https://cdn.other/audio.mp3', 'https://cdn.other/audio.mp3', 200],
+]) {
+  test(`el respaldo no reutiliza audio de caché: ${label}`, async () => {
+    const hook = player([source, bridge]);
+    await hook.install();
+    const captured = hook.request(capturedUrl);
+    if (label === 'respuesta tardía') {
+      const manifest = hook.request(new URL('/streamer/new/manifest.mpd', location).href);
+      manifest.finish('<MPD/>');
+      await manifest.result;
+    }
+    captured.finish('other-call', {status, headers:{'content-type':'audio/mpeg'}});
+    await captured.result;
+    await flush();
+    hook.order({type:'verint-fetch-media', requestId:'cache-miss', urls:[requestedUrl]});
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await flush();
+      hook.failFetch(requestedUrl, 'sin red');
+    }
+    await flush();
+    const replies = hook.messages.filter(message => message.requestId === 'cache-miss');
+    assert.deepEqual(replies.map(message => message.type), ['verint-media-error']);
+  });
+}
+
 test('captura MediaSource con appendBuffer y entrega los fragmentos al background', async () => {
   const hook = player([source, bridge]);
   await hook.install();

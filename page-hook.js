@@ -222,7 +222,7 @@
         ...target, fields, selectionGroup, selectedIdentity: selection?.identity, metadataSequence: ++metadataSequence,
       };
     }
-    return {...target, selectionSequence};
+    return {...target, selectionSequence, mediaGeneration};
   }
 
   function metadataIdentity(text) {
@@ -273,15 +273,6 @@
     }
   }
 
-  function cacheKeys(url) {
-    const keys = [String(url)];
-    const parsed = parseUrl(url);
-    if (parsed && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
-      keys.push(parsed.hostname + parsed.pathname, parsed.hostname + parsed.pathname + parsed.search);
-    }
-    return keys;
-  }
-
   function copyBuffer(buffer) {
     if (!buffer) return null;
     if (ArrayBuffer.isView(buffer)) return buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
@@ -301,15 +292,7 @@
     const copy = copyBuffer(buffer);
     if (!copy) return;
     const entry = {buffer: copy, mime: normalizeMime(mime)};
-    for (const key of cacheKeys(url)) responseCache.set(key, entry);
-  }
-
-  function lookupCache(url) {
-    for (const key of cacheKeys(url)) {
-      const hit = responseCache.get(key);
-      if (hit) return hit;
-    }
-    return null;
+    responseCache.set(url, entry);
   }
 
   function newCapture(entry) {
@@ -584,9 +567,9 @@
     } else {
       return;
     }
-    if (readBuffer) {
+    if (status === 200 && readBuffer && request.mediaGeneration === mediaGeneration) {
       Promise.resolve().then(() => readBuffer()).then(buffer => {
-        if (buffer) cacheResponse(request.url, buffer, mime);
+        if (buffer && request.mediaGeneration === mediaGeneration) cacheResponse(request.url, buffer, mime);
       }).catch(() => {});
     }
   }
@@ -734,7 +717,7 @@
         const captured = await capturedBuffer(captures.get(known.id));
         if (captured.buffer) return captured;
       }
-      const cached = lookupCache(target.href);
+      const cached = responseCache.get(target.href);
       if (cached) return {buffer: cached.buffer.slice(0), mimeType: cached.mime || '', cached: true};
     }
     const init = {credentials: 'include', cache: 'no-store', redirect: 'follow'};
@@ -746,7 +729,7 @@
       const buffer = await response.arrayBuffer();
       return {buffer, mimeType: mime, cached: false};
     } catch (error) {
-      const cached = lookupCache(url);
+      const cached = responseCache.get(target?.href);
       if (cached?.buffer) return {buffer: cached.buffer.slice(0), mimeType: cached.mime || '', cached: true};
       throw error;
     }

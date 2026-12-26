@@ -644,9 +644,10 @@ async function handleTab(selection, localOnly = false) {
       if (environment !== await selectedEnvironment()) throw new Error('El entorno cambió. Confirma de nuevo.');
       const current = await confirmedCall(tabId, streamId);
       if (current.selectionSequence !== initial.selectionSequence || current.documentId !== initial.documentId ||
-          current.mediaSequence !== initial.mediaSequence) {
+          current.plan.kind !== plan.kind || (plan.kind !== 'dash' && current.mediaSequence !== initial.mediaSequence)) {
         throw new Error('La selección del reproductor cambió. Confirma de nuevo.');
       }
+      return current;
     };
     if (!localOnly) {
       const existing = (await getOps()).find(op => op.streamId === streamId && operationEnvironment(op) === environment);
@@ -663,9 +664,8 @@ async function handleTab(selection, localOnly = false) {
     try {
       audioBlob = await extractPlan(targetSelection, plan, maxBytes, info);
     } catch (primaryError) {
-      const fallback = (await getTabState(tabId))?.fallbackPlan;
+      const {fallbackPlan:fallback} = await revalidate();
       if (!fallback || fallback === plan || plan.kind === 'stream') throw primaryError;
-      await revalidate();
       info.usedFallbackPlan = true;
       info.fallback = true;
       info.method = fallback.method || fallback.kind || 'respaldo';

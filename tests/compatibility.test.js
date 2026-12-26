@@ -480,6 +480,40 @@ test('captura MediaSource y reconstruye el audio con su extensión', async () =>
     text:'captured-webm', order:'verint-capture-media', captureId:'cap-1'});
 });
 
+for (const change of ['respaldo', 'selección DASH']) {
+  test(`descarga DASH con un cambio de ${change} durante la extracción`, async () => {
+    const context = worker(); playback(context);
+    const operation = run(context, `
+      let startFetch, resumeFetch;
+      const fetchStarted = new Promise(resolve => { startFetch = resolve; });
+      const fetchPaused = new Promise(resolve => { resumeFetch = resolve; });
+      fetchBuffer = async url => {
+        if (url.endsWith('init.m4s')) { startFetch(); await fetchPaused; }
+        return new Blob([url.split('/').pop()]).arrayBuffer();
+      };
+      (async () => {
+        await event('selection');
+        await event('manifest');
+        await action('DOWNLOAD_ACTIVE');
+      })()
+    `);
+    await run(context, 'fetchStarted');
+    if (change === 'respaldo') {
+      await run(context, `media({streamId:'mse-fallback', mediaSequence:1, kind:'mse', captureId:'cap-new', mimeType:'audio/webm'})`);
+    } else {
+      await run(context, `event('selection', {selectionSequence:2}).then(() => event('manifest', {selectionSequence:2}))`);
+    }
+    run(context, 'resumeFetch()');
+    if (change === 'respaldo') {
+      await operation;
+      assert.equal(await run(context, 'downloadArgs.blob.text()'), 'init.m4s1.m4s');
+    } else {
+      await assert.rejects(operation, /selección del reproductor cambió/);
+      assert.equal(run(context, 'downloads'), 0);
+    }
+  });
+}
+
 test('si falla DASH usa la captura MediaSource como respaldo', async () => {
   const context = worker(); playback(context);
   const result = await run(context, `
@@ -487,10 +521,12 @@ test('si falla DASH usa la captura MediaSource como respaldo', async () => {
       getOps = async () => [];
       await event('selection');
       await event('manifest');
-      await media({streamId:'mse-fallback', mediaSequence:1, url:'blob:https://verint15sd.sp.securitasdirect.local/ms2',
-        kind:'mse', mimeType:'audio/webm', source:'mse', captureId:'cap-fb'});
       const summary = await getActiveMedia();
-      fetchBuffer = async () => { throw new Error('sin red'); };
+      fetchBuffer = async () => {
+        await media({streamId:'mse-fallback', mediaSequence:1, url:'blob:https://verint15sd.sp.securitasdirect.local/ms2',
+          kind:'mse', mimeType:'audio/webm', source:'mse', captureId:'cap-fb'});
+        throw new Error('sin red');
+      };
       chrome.tabs.sendMessage = async (tabId, message, options) => {
         sentOrders.push({tabId, message, options});
         queueMicrotask(() => {
