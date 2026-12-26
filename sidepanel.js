@@ -183,7 +183,6 @@ const mediaMessages = {
   loading:'Leyendo manifiesto…',
   unreadable:'No se pudo leer la respuesta de audio.',
   unsupported:'Formato de audio no compatible.',
-  'blocked-source':'Audio detectado. Verint no ofrece una dirección HTTPS permitida para descargarlo.',
 };
 
 function callMetadataRows(fields) {
@@ -207,7 +206,9 @@ function renderActive() {
   }
   const seconds = Math.round(active.totalSeconds || 0);
   const duration = seconds ? ` · ${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}` : '';
-  text.textContent = `${active.fragments} fragmentos${duration} · ${active.suggestedName ? `${active.suggestedName}.mp4` : 'nombre manual'}`;
+  const method = active.method ? `Método: ${active.method} · ` : '';
+  const extension = active.extension || '.mp4';
+  text.textContent = `${method}${active.fragments} fragmentos${duration} · ${active.suggestedName ? `${active.suggestedName}${extension}` : 'nombre manual'}`;
 }
 
 async function loadHistory() {
@@ -479,6 +480,11 @@ $('back-btn').addEventListener('click', backToList);
 function clearCallProgress() {
   $('progress-wrap').hidden = true;
   $('progress-bar').style.width = '0%';
+  const stop = $('stop-capture-btn');
+  if (stop) {
+    stop.hidden = true;
+    stop.disabled = false;
+  }
 }
 function isSelectedJob(job) {
   return job.selection === selection && job.environment === environment && sameCall(job, state.active);
@@ -498,7 +504,12 @@ async function runCallAction(download) {
   try {
     if (download) await startDownload('DOWNLOAD_ACTIVE', fields);
     else await panelMessage('EXTRACT_ACTIVE', {...fields, previousCall});
-    if (isSelectedJob(job) && (download || !job.completed)) showStatus(statusId, download ? 'Descarga iniciada en Chrome.' : 'Llamada preparada y añadida a la cola de subida.');
+    const methodNote = job.method ? ` Método: ${job.method}.` : '';
+    const fallbackNote = job.fallback ? ' Respaldo activado.' : '';
+    if (isSelectedJob(job) && (download || !job.completed)) {
+      showStatus(statusId, download ? `Descarga iniciada en Chrome.${methodNote}${fallbackNote}` :
+        `Llamada preparada y añadida a la cola de subida.${methodNote}${fallbackNote}`);
+    }
   } catch (error) {
     if (isSelectedJob(job)) showStatus(statusId, error.message, true);
   } finally {
@@ -511,6 +522,18 @@ async function runCallAction(download) {
 
 $('extract-btn').addEventListener('click', () => runCallAction(false));
 $('download-btn').addEventListener('click', () => runCallAction(true));
+$('stop-capture-btn')?.addEventListener('click', async () => {
+  const active = state.active;
+  if (!active) return;
+  const button = $('stop-capture-btn');
+  button.disabled = true;
+  try {
+    await panelMessage('STOP_CAPTURE', {tabId:active.tabId, streamId:active.streamId});
+  } catch (error) {
+    button.disabled = false;
+    showStatus('upload-status', error.message, true);
+  }
+});
 
 chrome.runtime.onMessage.addListener(message => {
   if (!message || !environment) return;
@@ -519,7 +542,16 @@ chrome.runtime.onMessage.addListener(message => {
     const job = callJobs.get(message.tabId);
     if (!job || !isSelectedJob(job) || !sameCall(job, message) || message.environment !== job.environment) return;
     job.completed = message.stage === 'done';
-    showStatus(job.statusId, message.message);
+    if (message.fallback) job.fallback = true;
+    if (message.method) job.method = message.method;
+    const stop = $('stop-capture-btn');
+    if (stop) {
+      const capturing = message.stage === 'capturing';
+      stop.hidden = !capturing;
+      if (!capturing) stop.disabled = false;
+    }
+    const prefix = message.fallback && !/respaldo/i.test(message.message || '') ? 'Aviso de respaldo: ' : '';
+    showStatus(job.statusId, `${prefix}${message.message}`);
     $('progress-bar').style.width = `${message.percent || 0}%`;
   }
 });

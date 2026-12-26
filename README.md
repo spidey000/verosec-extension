@@ -1,8 +1,8 @@
-# Verint Audio a Verosec 2.4.1
+# Verint Audio a Verosec 2.5.0
 
 ## Cargar la extensión en Chrome 120 o posterior
 
-1. Descarga `verosec-extension-2.4.1-chrome.zip` desde [Releases](https://github.com/spidey000/verosec-extension/releases) y descomprímelo.
+1. Descarga el ZIP de la versión más reciente desde [Releases](https://github.com/spidey000/verosec-extension/releases) y descomprímelo.
 2. Abre `chrome://extensions` y activa **Modo de desarrollador**.
 3. Pulsa **Cargar descomprimida** y selecciona la carpeta que contiene `manifest.json`.
 4. Recarga Verint y pulsa el icono de la extensión para abrir el panel.
@@ -13,17 +13,19 @@
 2. Pulsa el icono de la extensión y comprueba que el panel muestra la llamada correcta.
 3. En **Ajustes → Entorno de VeroSec**, elige **Dev** (predeterminado) o **Producción** y pulsa **Guardar entorno**. Los envíos ya preparados conservan su destino.
 4. Revisa **Metadatos de la llamada**. Si corresponde, marca **Llamada previa** y pulsa **Extraer y encolar llamada**.
-5. La extensión descarga y une los fragmentos de audio antes de subirlos a VeroSec. Sigue el envío en **En curso** y abre la evaluación desde **Mis llamadas**.
+5. La extensión descarga y une el audio antes de subirlo a VeroSec. El panel indica el **método de extracción** y avisa cuando se usa un respaldo. Sigue el envío en **En curso** y abre la evaluación desde **Mis llamadas**.
 
 En **Ajustes → Campos del nombre de archivo**, marca los campos que quieres incluir y pulsa **Guardar campos**. De forma predeterminada se usan la hora de inicio y el ANI («Marcado desde»). Si no marcas ninguno o falta uno de los elegidos, el panel pide un nombre. La extensión solo adjunta los datos de la fila que pudo vincular a la reproducción; pulsar otra fila no cambia los datos de la llamada ya abierta. Los campos elegidos afectan al nombre, no a los metadatos adjuntos.
 
 En **Dev**, VeroSec guarda los metadatos de los nuevos envíos y los muestra en el detalle de la evaluación. **Producción** aún no los guarda.
 
-Para guardar el audio sin enviarlo, pulsa **Descargar MP4** en la llamada activa. También puedes volver a descargar una grabación guardada desde **Mis llamadas**. El límite de 50 MiB se aplica al envío a Verosec, no a la descarga local. La extensión no admite archivos de entrada del disco; para subir un audio que ya tienes, usa la web de VeroSec.
+Para guardar el audio sin enviarlo, pulsa **Descargar MP4** en la llamada activa. El archivo se guarda con la extensión del formato detectado (`.mp4`, `.mp3`, `.wav`, `.aac`, `.ogg`, `.webm`, `.ts`, etc.). También puedes volver a descargar una grabación guardada desde **Mis llamadas**. El límite de 50 MiB se aplica al envío a Verosec, no a la descarga local. La extensión no admite archivos de entrada del disco; para subir un audio que ya tienes, usa la web de VeroSec.
 
 **Mis llamadas** e **Histórico** muestran solo el entorno seleccionado. El histórico compartido se carga al abrir la pestaña y muestra las últimas 50 evaluaciones; las API actuales no ofrecen cursor. Dev muestra la posición y, cuando el servidor la ofrece, la espera estimada. Una estimación vencida no significa que la evaluación haya terminado. Si Producción no confirma una subida, comprueba el histórico antes de repetirla: la extensión no reenvía automáticamente las subidas con resultado incierto.
 
-El panel solo detecta audio en las dos páginas Verint autorizadas. Si no se conecta con el reproductor, recarga Verint y vuelve a abrir la llamada. Si detecta audio pero no ofrece una dirección HTTPS permitida, pide a TI habilitar HTTPS para los fragmentos o facilitar la exportación oficial. La extensión no descarga fragmentos por HTTP.
+El panel detecta audio en las páginas autorizadas de Verint (`*.securitasdirect.local`, `*.securitasdirect.2.local` y `*.vsdpro.local`, por HTTP o HTTPS): DASH, HLS (`.m3u8`, incluidas variantes de audio, segmentos TS, fMP4 y AES-128), audio progresivo (MP4, MP3, WAV, AAC, OGG, WebM), `blob:`, MediaSource, `<audio>`/`<video>` y `srcObject`/MediaStream. Acepta cualquier URL de audio HTTP o HTTPS, con cualquier host, puerto, IP, usuario/contraseña (convertido a Basic) y redirecciones, con cookies de sesión. Chrome pedirá permiso para acceder a cualquier URL porque los CDN pueden estar en otros hosts.
+
+La descarga intenta primero el service worker; si falla por CORS, contenido mixto o cookies, usa el contexto de la página y, si tampoco puede, las respuestas ya capturadas del reproductor. Para `blob:`/MediaSource se concatenan los fragmentos añadidos al SourceBuffer y puede ser necesario reproducir la llamada para completarlos. Para `srcObject`/MediaStream o cuando no hay URL descargable, se captura el audio de la pestaña en tiempo real como WebM; pulsa **Detener captura** o espera al final de la reproducción. Si no se conecta con el reproductor, recarga Verint y vuelve a abrir la llamada.
 
 No uses llamadas reales sin autorización para exportarlas y enviarlas. La subida a Dev se verificó con audio sintético; todavía no se ha probado la descarga completa desde una sesión real de Verint.
 

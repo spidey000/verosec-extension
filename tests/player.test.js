@@ -19,20 +19,31 @@ const metadataBody = id => JSON.stringify({mediaInfo:[
 ]});
 
 function deferred() {
-  let resolve;
-  const promise = new Promise(settle => { resolve = settle; });
-  return {promise, resolve};
+  let resolve, reject;
+  const promise = new Promise((settle, fail) => { resolve = settle; reject = fail; });
+  return {promise, resolve, reject};
 }
 
 function player(scripts = [source]) {
   const messages = [];
   const requests = new Map();
+  const fetchInits = new Map();
   const listeners = [];
+  const runtimeListeners = [];
+  const docListeners = new Map();
+  const posted = [];
   let channels = 0;
   let transfers = 0;
   let selected = [];
   let allRows = [];
-  const document = {querySelectorAll:() => selected};
+  let objectUrlSequence = 0;
+  const document = {
+    querySelectorAll: selector => selector === 'audio, video' ? [] : selected,
+    addEventListener(type, handler) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(handler);
+    },
+  };
   function showRows(...fields) {
     allRows = fields.map(values => {
       const cells = Object.entries(values).map(([columnid,value]) => ({
@@ -48,10 +59,26 @@ function player(scripts = [source]) {
     selected = allRows.slice(0,1);
   }
   showRows(tableFields);
+  function responseFor(text, options = {}) {
+    const status = options.status ?? 200;
+    const readText = () => Promise.resolve(text);
+    const readBuffer = async () => {
+      const value = await Promise.resolve(text);
+      if (value instanceof ArrayBuffer) return value.slice(0);
+      if (ArrayBuffer.isView(value)) return value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+      return new TextEncoder().encode(typeof value === 'string' ? value : JSON.stringify(value ?? '')).buffer;
+    };
+    return {
+      status, ok: status >= 200 && status < 300, headers: new Headers(options.headers || {}),
+      text: readText, arrayBuffer: readBuffer, clone: () => ({text: readText, arrayBuffer: readBuffer}),
+    };
+  }
   const window = {
-    fetch(url) {
+    fetch(url, init) {
+      const key = url instanceof Request ? url.url : String(url);
       const response = deferred();
-      requests.set(url, response.resolve);
+      requests.set(key, response);
+      if (init) fetchInits.set(key, init);
       return response.promise;
     },
     addEventListener(type, handler) {
@@ -60,6 +87,7 @@ function player(scripts = [source]) {
     },
     postMessage(data, origin, ports = []) {
       assert.equal(origin, location.origin);
+      posted.push(data?.type);
       transfers += ports.length;
       queueMicrotask(() => {
         for (const listener of listeners) listener({source:window, origin, data, ports});
@@ -85,16 +113,47 @@ function player(scripts = [source]) {
   class MessageChannel {
     constructor() {
       channels++;
-      this.port1 = {};
-      this.port2 = {postMessage: data => queueMicrotask(() => this.port1.onmessage({data}))};
+      const port1 = {onmessage: null, postMessage: data => queueMicrotask(() => {
+        if (port2.onmessage) port2.onmessage({data});
+      })};
+      const port2 = {onmessage: null, postMessage: (data, transfer) => queueMicrotask(() => {
+        if (port1.onmessage) port1.onmessage({data});
+      })};
+      this.port1 = port1;
+      this.port2 = port2;
     }
   }
   class XMLSerializer {
     serializeToString(document) { return document.text; }
   }
+  class ContextURL extends URL {}
+  ContextURL.createObjectURL = object => {
+    const url = `blob:${location.origin}/object-${++objectUrlSequence}`;
+    return url;
+  };
+  ContextURL.revokeObjectURL = () => {};
+  class FakeMediaSource {
+    constructor() { this.buffers = []; }
+    addSourceBuffer(mime) {
+      const buffer = new FakeSourceBuffer(mime);
+      this.buffers.push(buffer);
+      return buffer;
+    }
+  }
+  class FakeSourceBuffer {
+    constructor(mime) { this.mime = mime; this.appended = []; }
+    appendBuffer(data) { this.appended.push(data); }
+  }
+  class FakeMediaStream {
+    constructor(id = 'stream-1') { this.id = id; }
+  }
   const context = {
-    window, document, location, XMLHttpRequest:MockXHR, URL, Request, Headers, TextDecoder, Blob, XMLSerializer, MessageChannel,
-    chrome:{runtime:{sendMessage:async message => { messages.push(message); }}},
+    window, document, location, XMLHttpRequest:MockXHR, URL:ContextURL, Request, Headers, TextDecoder, TextEncoder,
+    Blob, XMLSerializer, MessageChannel, MediaSource:FakeMediaSource, SourceBuffer:FakeSourceBuffer,
+    MediaStream:FakeMediaStream, queueMicrotask, btoa, atob,
+    setTimeout: callback => { queueMicrotask(callback); return 0; }, clearTimeout() {},
+    chrome:{runtime:{id:'test-extension', sendMessage:async message => { messages.push(message); },
+      onMessage:{addListener: fn => runtimeListeners.push(fn)}}},
   };
   if (scripts.length === 1) {
     runInNewContext(source, context);
@@ -106,6 +165,8 @@ function player(scripts = [source]) {
   return {
     messages,
     XHR:MockXHR,
+    fetchInits,
+    posted,
     async install() {
       for (const script of scripts) {
         runInNewContext(script, context);
@@ -121,13 +182,32 @@ function player(scripts = [source]) {
     showRows,
     select(...indexes) { selected = indexes.map(index => allRows[index]); },
     request(url, init) {
+      const key = url instanceof Request ? url.url : String(url);
       const result = window.fetch(url, init ?? (url === metadataUrl ? {body:playbackBody} : undefined));
-      const resolve = requests.get(url);
+      const entry = requests.get(key);
       return {
         result,
-        finish(text) { resolve({status:200, clone:() => ({text:() => Promise.resolve(text)})}); },
+        finish(text, options) { entry.resolve(responseFor(text, options)); },
+        fail(message) { entry.reject(new Error(message)); },
       };
     },
+    finishFetch(url, text, options) {
+      const entry = requests.get(url);
+      assert.ok(entry, `No fetch registered for ${url}`);
+      entry.resolve(responseFor(text, options));
+    },
+    failFetch(url, message) {
+      const entry = requests.get(url);
+      assert.ok(entry, `No fetch registered for ${url}`);
+      entry.reject(new Error(message));
+    },
+    order(message) {
+      for (const listener of runtimeListeners) listener(message, {id:'test-extension'});
+    },
+    fireMediaEvent(element, type = 'play') {
+      for (const handler of docListeners.get(type) || []) handler({target: element, type});
+    },
+    run(code) { return runInNewContext(code, context); },
     events() {
       return messages.map(({type, streamId, selectionSequence}) => [type, streamId, selectionSequence]);
     },
@@ -319,4 +399,171 @@ test('absent, ambiguous, or mismatching playback identities do not label a manif
     ['verint-manifest', 'call', 1],
     ['verint-selection', '', 2],
   ]);
+});
+
+test('detecta una respuesta MP3 progresiva y la reporta con su autorización', async () => {
+  const hook = player([source, bridge]);
+  await hook.install();
+  const url = 'https://cdn.unknown.example/audio.mp3';
+  const request = hook.request(url, {headers:{Authorization:'Bearer token'}});
+  request.finish('mp3-bytes', {headers:{'content-type':'audio/mpeg'}});
+  await request.result;
+  await flush();
+  const media = hook.messages.filter(message => message.type === 'verint-media').at(-1);
+  assert.ok(media);
+  assert.equal(media.url, url);
+  assert.equal(media.kind, 'progressive');
+  assert.equal(media.mimeType, 'audio/mpeg');
+  assert.equal(media.authorization, 'Bearer token');
+  assert.equal(media.source, 'response');
+  assert.match(media.streamId, /^audio-/);
+  assert.equal(media.mediaSequence, 1);
+});
+
+test('detecta por Content-Type un audio sin extensión en la URL', async () => {
+  const hook = player([source, bridge]);
+  await hook.install();
+  const url = 'https://cdn.unknown.example/playback?id=42';
+  const request = hook.request(url);
+  request.finish('wav-bytes', {headers:{'content-type':'audio/wav'}});
+  await request.result;
+  await flush();
+  const media = hook.messages.filter(message => message.type === 'verint-media').at(-1);
+  assert.ok(media);
+  assert.equal(media.url, url);
+  assert.equal(media.kind, 'progressive');
+  assert.equal(media.mimeType, 'audio/wav');
+});
+
+test('detecta una lista HLS m3u8 y envía su contenido', async () => {
+  const hook = player([source, bridge]);
+  await hook.install();
+  const url = 'https://cdn.other/hls/list.m3u8';
+  const playlist = '#EXTM3U\n#EXTINF:2,\nseg0.ts\n#EXTINF:1,\nseg1.ts\n#EXT-X-ENDLIST';
+  const request = hook.request(url);
+  request.finish(playlist, {headers:{'content-type':'application/vnd.apple.mpegurl'}});
+  await request.result;
+  await flush();
+  const media = hook.messages.filter(message => message.type === 'verint-media').at(-1);
+  assert.ok(media);
+  assert.equal(media.kind, 'hls');
+  assert.equal(media.playlistText, playlist);
+  assert.equal(media.mimeType, 'application/vnd.apple.mpegurl');
+});
+
+test('el bridge reenvía órdenes de descarga y devuelve los fragmentos sin usar window.postMessage', async () => {
+  const hook = player([source, bridge]);
+  await hook.install();
+  const url = 'https://cdn.other/audio.mp3';
+  hook.order({type:'verint-fetch-media', requestId:'r1', urls:[url], headers:{Authorization:'Bearer secret'}});
+  await flush();
+  assert.ok(hook.fetchInits.has(url));
+  assert.equal(hook.fetchInits.get(url).credentials, 'include');
+  assert.equal(hook.fetchInits.get(url).headers.Authorization, 'Bearer secret');
+  hook.finishFetch(url, 'page-bytes', {headers:{'content-type':'audio/mpeg'}});
+  await flush();
+  const chunks = hook.messages.filter(message => message.type === 'verint-media-chunk' && message.requestId === 'r1');
+  assert.ok(chunks.length >= 1);
+  assert.equal(Buffer.from(chunks.map(chunk => chunk.buffer).join(''), 'base64').toString(), 'page-bytes');
+  assert.equal(chunks[0].index, 0);
+  assert.equal(chunks[0].total, 1);
+  assert.equal(chunks[0].mime, 'audio/mpeg');
+  const complete = hook.messages.find(message => message.type === 'verint-media-complete' && message.requestId === 'r1');
+  assert.ok(complete);
+  assert.equal(complete.total, 1);
+  assert.equal(hook.posted.includes('fetch-media'), false);
+  assert.ok(hook.posted.every(type => ['ready', 'probe', 'port'].includes(type)));
+});
+
+test('si el fetch en la página falla por CORS usa la respuesta ya capturada', async () => {
+  const hook = player([source, bridge]);
+  await hook.install();
+  const url = 'https://cdn.other/cached.mp3';
+  const request = hook.request(url);
+  request.finish('cached-bytes', {headers:{'content-type':'audio/mpeg'}});
+  await request.result;
+  await flush();
+  await flush();
+  hook.order({type:'verint-fetch-media', requestId:'r2', urls:[url], headers:{}});
+  await flush();
+  hook.failFetch(url, 'CORS bloqueado');
+  await flush();
+  await flush();
+  const chunks = hook.messages.filter(message => message.type === 'verint-media-chunk' && message.requestId === 'r2');
+  assert.ok(chunks.length >= 1);
+  assert.equal(Buffer.from(chunks.map(chunk => chunk.buffer).join(''), 'base64').toString(), 'cached-bytes');
+  assert.ok(hook.messages.some(message => message.type === 'verint-media-complete' && message.requestId === 'r2'));
+  const failed = hook.messages.find(message => message.type === 'verint-media-error' && message.requestId === 'r2');
+  assert.equal(failed, undefined);
+});
+
+test('captura MediaSource con appendBuffer y entrega los fragmentos al background', async () => {
+  const hook = player([source, bridge]);
+  await hook.install();
+  const url = hook.run(`(() => {
+    const mediaSource = new MediaSource();
+    const url = URL.createObjectURL(mediaSource);
+    const sourceBuffer = mediaSource.addSourceBuffer('audio/webm; codecs=opus');
+    sourceBuffer.appendBuffer(new TextEncoder().encode('part-one').buffer);
+    sourceBuffer.appendBuffer(new TextEncoder().encode('part-two').buffer);
+    return url;
+  })()`);
+  await flush();
+  const media = hook.messages.filter(message => message.type === 'verint-media').at(-1);
+  assert.ok(media);
+  assert.equal(media.kind, 'mse');
+  assert.equal(media.mimeType, 'audio/webm');
+  assert.equal(media.source, 'mse');
+  assert.equal(media.url, url);
+  assert.ok(media.captureId);
+  hook.order({type:'verint-capture-media', requestId:'cap-req', captureId:media.captureId});
+  await flush();
+  await flush();
+  const chunks = hook.messages.filter(message => message.type === 'verint-mse-chunk' && message.requestId === 'cap-req');
+  chunks.sort((a, b) => a.index - b.index);
+  assert.equal(chunks.length, 2);
+  assert.equal(Buffer.from(chunks[0].buffer, 'base64').toString(), 'part-one');
+  assert.equal(Buffer.from(chunks[1].buffer, 'base64').toString(), 'part-two');
+  assert.equal(chunks[0].total, 2);
+  assert.ok(hook.messages.some(message => message.type === 'verint-media-complete' && message.requestId === 'cap-req' && message.total === 2));
+});
+
+test('captura un Blob de audio y lo devuelve a petición del background', async () => {
+  const hook = player([source, bridge]);
+  await hook.install();
+  const url = hook.run(`(() => URL.createObjectURL(new Blob(['blob-mp3'], {type:'audio/mpeg'})))()`);
+  const request = hook.request(url);
+  request.finish('respuesta', {headers:{'content-type':'audio/mpeg'}});
+  await request.result;
+  await flush();
+  const media = hook.messages.filter(message => message.type === 'verint-media').at(-1);
+  assert.ok(media);
+  assert.equal(media.kind, 'blob');
+  assert.equal(media.url, url);
+  assert.match(media.captureId, /^cap-/);
+  hook.order({type:'verint-capture-media', requestId:'blob-req', captureId:media.captureId});
+  await flush();
+  await flush();
+  const chunk = hook.messages.find(message => message.type === 'verint-mse-chunk' && message.requestId === 'blob-req');
+  assert.ok(chunk);
+  assert.equal(Buffer.from(chunk.buffer, 'base64').toString(), 'blob-mp3');
+  assert.ok(hook.messages.some(message => message.type === 'verint-media-complete' && message.requestId === 'blob-req'));
+});
+
+test('detecta srcObject MediaStream en un elemento de audio y avisa del final', async () => {
+  const hook = player([source, bridge]);
+  await hook.install();
+  const stream = hook.run(`new MediaStream('live-1')`);
+  const element = {tagName:'AUDIO', srcObject:stream, duration:42};
+  hook.fireMediaEvent(element, 'play');
+  await flush();
+  const media = hook.messages.filter(message => message.type === 'verint-media').at(-1);
+  assert.ok(media);
+  assert.equal(media.kind, 'stream');
+  assert.equal(media.source, 'srcObject');
+  assert.match(media.streamId, /^stream-/);
+  assert.equal(media.duration, 42);
+  hook.fireMediaEvent(element, 'ended');
+  await flush();
+  assert.ok(hook.messages.some(message => message.type === 'verint-media-ended' && message.streamId === media.streamId));
 });
