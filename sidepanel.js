@@ -9,7 +9,7 @@ let detailId = null, detailData = null, detailQueue = null, detailRequest = null
 let dailyCallGoal = DEFAULT_SHIFT_GOAL, dailyCallScaleMax = DEFAULT_SHIFT_VISUAL_MAX;
 let localShiftReady = false, shiftHistory, shiftHistoryRequest, shiftHistoryAttempt, latestShiftAnalytics;
 let shiftSegments = [], filledSegments = 0, hourlyChartKey;
-let shiftPopoverPinned = false, shiftPopoverTimer, listScrollTop = 0;
+let listScrollTop = 0;
 
 async function panelMessage(type, fields = {}) {
   const result = await chrome.runtime.sendMessage({type, environment, ...fields, panelSessionId});
@@ -306,45 +306,19 @@ function renderShiftPopover() {
 }
 
 function closeShiftPopover() {
-  clearTimeout(shiftPopoverTimer);
-  shiftPopoverPinned = false;
   $('shift-popover').hidden = true;
   $('shift-goal').setAttribute('aria-expanded', 'false');
 }
 
 function initShiftPopover() {
   const trigger = $('shift-goal'), bubble = $('shift-popover');
-  function open() {
-    clearTimeout(shiftPopoverTimer);
-    if (settingsDialog.open) return;
-    setDownloadMenu(false);
-    if (bubble.hidden) {
-      bubble.hidden = false;
-      trigger.setAttribute('aria-expanded', 'true');
-      renderShiftPopover();
-    }
-  }
-  function scheduleClose() {
-    clearTimeout(shiftPopoverTimer);
-    shiftPopoverTimer = setTimeout(() => {
-      if (!shiftPopoverPinned && !trigger.matches(':hover, :focus-visible') &&
-          !bubble.matches(':hover, :focus-within')) closeShiftPopover();
-    }, 150);
-  }
-  trigger.addEventListener('pointerenter', event => { if (event.pointerType === 'mouse') open(); });
-  trigger.addEventListener('pointerleave', scheduleClose);
-  trigger.addEventListener('focus', () => { if (trigger.matches(':focus-visible')) open(); });
-  trigger.addEventListener('blur', scheduleClose);
   trigger.addEventListener('click', () => {
-    if (shiftPopoverPinned) closeShiftPopover();
-    else {
-      shiftPopoverPinned = true;
-      open();
-    }
+    if (!bubble.hidden) { closeShiftPopover(); return; }
+    setDownloadMenu(false);
+    bubble.hidden = false;
+    trigger.setAttribute('aria-expanded', 'true');
+    renderShiftPopover();
   });
-  bubble.addEventListener('pointerenter', () => clearTimeout(shiftPopoverTimer));
-  bubble.addEventListener('pointerleave', scheduleClose);
-  bubble.addEventListener('focusout', scheduleClose);
   document.addEventListener('pointerdown', event => {
     if (!bubble.hidden && !trigger.contains(event.target) && !bubble.contains(event.target)) closeShiftPopover();
   });
