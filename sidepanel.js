@@ -6,7 +6,10 @@ let environment, API, state = {active:null, operations:[]}, stateRequest = 0, se
 let changingRowPick = false;
 let tab = 'active', view = 'list', historyItems = null, historyLoading = false, listMarkup;
 let detailId = null, detailData = null, detailQueue = null, detailRequest = null, detailTimer = null, detailStateMarkup, estimateTimer = null;
-let dailyCallGoal = DEFAULT_SHIFT_GOAL, localShiftReady = false, shiftHistory, shiftHistoryRequest, shiftHistoryAttempt;
+let dailyCallGoal = DEFAULT_SHIFT_GOAL, dailyCallScaleMax = DEFAULT_SHIFT_VISUAL_MAX;
+let localShiftReady = false, shiftHistory, shiftHistoryRequest, shiftHistoryAttempt, latestShiftAnalytics;
+let shiftSegments = [], filledSegments = 0, hourlyChartKey;
+let shiftPopoverPinned = false, shiftPopoverTimer, listScrollTop = 0;
 
 async function panelMessage(type, fields = {}) {
   const result = await chrome.runtime.sendMessage({type, environment, ...fields, panelSessionId});
@@ -202,31 +205,155 @@ function sameCall(a, b) {
   return a?.tabId === b?.tabId && a?.streamId === b?.streamId;
 }
 
+function setShiftText(id, value) {
+  const node = $(id);
+  if (node.textContent !== value) node.textContent = value;
+}
+
+function initShiftSegments() {
+  const max = dailyCallScaleMax;
+  if (shiftSegments.length === max) return;
+  setShiftText('shift-scale-max', String(max));
+  const track = $('shift-segments');
+  track.style.setProperty('--segment-count', max);
+  track.style.setProperty('--segment-gap', `${Math.min(.6, 60 / max)}px`);
+  const fragment = document.createDocumentFragment();
+  shiftSegments = Array.from({length:max}, () => {
+    const cell = document.createElement('span');
+    cell.className = 'shift-segment';
+    fragment.append(cell);
+    return cell;
+  });
+  track.replaceChildren(fragment);
+  filledSegments = 0;
+}
+
+function paintShiftSegments(real, expected) {
+  const fill = Math.min(dailyCallScaleMax, real ?? 0);
+  for (let i = Math.min(fill, filledSegments); i < Math.max(fill, filledSegments); i++) {
+    shiftSegments[i].classList.toggle('is-filled', i < fill);
+  }
+  filledSegments = fill;
+  const marker = $('shift-expected-marker');
+  marker.style.setProperty('--expected-position', `${Math.min(100, expected / dailyCallScaleMax * 100)}%`);
+  marker.hidden = false;
+}
+
 function renderShiftGoal() {
-  const count = $('shift-goal-count'), status = $('shift-goal-status');
   const shift = shiftWindow(), before = shift.wallTime < SHIFT_START;
   const history = shiftHistory?.start === shift.start ? shiftHistory : null;
-  const progress = before || localShiftReady || history?.rows ?
-    shiftProgress(state.operations, dailyCallGoal, shift, history?.rows) : null;
-  const label = `${progress?.completed ?? '—'} / ${dailyCallGoal}`;
-  let message = 'Consultando el histórico…';
-  if (progress) {
-    const {completed, projected, phase, tone} = progress;
-    if (phase === 'before') message = 'El turno empieza a las 09:00';
-    else if (!history?.complete) {
-      if (history?.failed) message = 'Histórico no disponible · recuento parcial';
-      else if (history) message = 'Histórico parcial · límite del servidor';
-    } else if (completed >= dailyCallGoal) message = 'Objetivo alcanzado';
-    else if (phase === 'after') message = `Turno terminado · faltan ${dailyCallGoal - completed}`;
-    else if (projected === null) message = 'Calculando el ritmo · primeros 30 min';
-    else {
-      const pace = {green:'Buen ritmo', yellow:'Cerca del objetivo', red:'Ritmo insuficiente'}[tone];
-      message = `${phase === 'lunch' ? 'Pausa · ' : ''}${pace} · Previsión: ${projected}`;
+  const data = before || localShiftReady || history ?
+    shiftAnalytics(state.operations, dailyCallGoal, shift, history?.rows) : null;
+  const complete = before || Boolean(history?.complete);
+  const real = data?.completed ?? null;
+  const expected = data?.expected ?? Math.floor(dailyCallGoal * shiftWorkedSeconds(shift.wallTime) / SHIFT_WORK_SECONDS);
+  const actual = real === null ? '—' : `${complete ? '' : '≥'}${real}`;
+  const projection = complete && data?.projected != null ? String(data.projected) : '—';
+  const difference = !complete ? 'Recuento parcial' : data?.delta ?
+    `${data.delta > 0 ? '+' : '−'}${Math.abs(data.delta)} ${Math.abs(data.delta) === 1 ? 'llamada' : 'llamadas'}` : 'En ritmo';
+  const phase = data?.phase;
+  let status = '';
+  if (before) status = 'Turno desde las 09:00';
+  else if (!complete) status = history?.failed ? 'Histórico no disponible · recuento parcial' :
+    history ? 'Histórico parcial · límite del servidor' : 'Consultando el histórico…';
+  else if (phase === 'lunch') status = 'Pausa 14:00–15:00';
+  else if (phase === 'after') status = 'Turno terminado';
+  else if (real >= dailyCallGoal) status = 'Objetivo alcanzado';
+  else if (data?.projected === null) status = 'Calculando ritmo · primeros 30 min';
+
+  setShiftText('shift-goal-count', `${actual}/${dailyCallGoal}`);
+  setShiftText('shift-goal-projected', projection);
+  setShiftText('shift-goal-expected', `Esperadas: ${expected}`);
+  setShiftText('shift-goal-delta', difference);
+  setShiftText('shift-goal-status', status);
+  $('shift-goal-status').hidden = !status;
+  const tracker = $('shift-goal');
+  tracker.dataset.tone = complete ? data?.tone ?? 'neutral' : 'neutral';
+  tracker.setAttribute('aria-label', `Objetivo diario: ${actual} de ${dailyCallGoal}. Escala de ${dailyCallScaleMax} llamadas. Esperadas: ${expected}. ${difference}. Previsión: ${projection}. ${status}`);
+  paintShiftSegments(real, expected);
+  latestShiftAnalytics = {data, complete, status};
+  if (!$('shift-popover').hidden) renderShiftPopover();
+}
+
+function renderShiftHourlyChart(hours) {
+  const key = hours.map(h => `${h.count}:${+h.future}:${+h.partial}`).join(',');
+  if (key === hourlyChartKey) return;
+  hourlyChartKey = key;
+  const chart = $('shift-hourly-chart'), max = Math.max(1, ...hours.map(h => h.count));
+  chart.innerHTML = hours.map(h => `<div class="shift-hour" data-lunch="${h.lunch}" data-future="${h.future}" data-partial="${h.partial}">
+    <div class="shift-hour-plot"><span class="shift-hour-value">${h.future ? '—' : h.count}</span><span class="shift-hour-bar" style="--bar-height:${h.count / max * 100}%"></span></div>
+    <span class="shift-hour-label">${String(h.hour).padStart(2, '0')}h</span></div>`).join('');
+  chart.setAttribute('aria-label', hours.length ? 'Llamadas por hora: ' + hours.map(h =>
+    `${h.hour}:00, ${h.future ? 'futura' : `${h.count} llamadas`}${h.lunch ? ', comida' : ''}`).join('; ') : 'Sin datos');
+}
+
+const rateFormat = new Intl.NumberFormat('es-ES', {maximumFractionDigits:1});
+function renderShiftPopover() {
+  if (!latestShiftAnalytics) return;
+  const {data, complete, status} = latestShiftAnalytics;
+  setShiftText('shift-pop-status', status || 'Turno 09:00–18:00 · comida 14:00–15:00');
+  setShiftText('shift-eta-label', complete && data?.eta.kind === 'achieved' ? 'Objetivo alcanzado a las' : 'Hora estimada del objetivo');
+  setShiftText('shift-eta', complete ? data?.eta.text ?? '—' : '—');
+  const rate = data?.rate;
+  setShiftText('shift-rate', complete && rate != null ? `${rateFormat.format(rate)} llamadas/h` : '—');
+  const duration = data?.durations;
+  const format = seconds => seconds == null ? '—' : durationClock(Math.round(seconds));
+  setShiftText('shift-duration-avg', format(duration?.average));
+  setShiftText('shift-duration-max', format(duration?.max));
+  setShiftText('shift-duration-min', format(duration?.min));
+  setShiftText('shift-duration-coverage', `Duraciones medidas: ${duration?.count ?? 0}/${duration?.total ?? 0}${complete ? '' : ' · histórico parcial'}`);
+  renderShiftHourlyChart(data?.hourly ?? []);
+}
+
+function closeShiftPopover() {
+  clearTimeout(shiftPopoverTimer);
+  shiftPopoverPinned = false;
+  $('shift-popover').hidden = true;
+  $('shift-goal').setAttribute('aria-expanded', 'false');
+}
+
+function initShiftPopover() {
+  const trigger = $('shift-goal'), bubble = $('shift-popover');
+  function open() {
+    clearTimeout(shiftPopoverTimer);
+    if (settingsDialog.open) return;
+    setDownloadMenu(false);
+    if (bubble.hidden) {
+      bubble.hidden = false;
+      trigger.setAttribute('aria-expanded', 'true');
+      renderShiftPopover();
     }
   }
-  $('shift-goal').dataset.tone = history?.complete ? progress?.tone ?? 'neutral' : 'neutral';
-  if (count.textContent !== label) count.textContent = label;
-  if (status.textContent !== message) status.textContent = message;
+  function scheduleClose() {
+    clearTimeout(shiftPopoverTimer);
+    shiftPopoverTimer = setTimeout(() => {
+      if (!shiftPopoverPinned && !trigger.matches(':hover, :focus-visible') &&
+          !bubble.matches(':hover, :focus-within')) closeShiftPopover();
+    }, 150);
+  }
+  trigger.addEventListener('pointerenter', event => { if (event.pointerType === 'mouse') open(); });
+  trigger.addEventListener('pointerleave', scheduleClose);
+  trigger.addEventListener('focus', () => { if (trigger.matches(':focus-visible')) open(); });
+  trigger.addEventListener('blur', scheduleClose);
+  trigger.addEventListener('click', () => {
+    if (shiftPopoverPinned) closeShiftPopover();
+    else {
+      shiftPopoverPinned = true;
+      open();
+    }
+  });
+  bubble.addEventListener('pointerenter', () => clearTimeout(shiftPopoverTimer));
+  bubble.addEventListener('pointerleave', scheduleClose);
+  bubble.addEventListener('focusout', scheduleClose);
+  document.addEventListener('pointerdown', event => {
+    if (!bubble.hidden && !trigger.contains(event.target) && !bubble.contains(event.target)) closeShiftPopover();
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || bubble.hidden) return;
+    event.preventDefault();
+    if (bubble.contains(document.activeElement)) trigger.focus();
+    closeShiftPopover();
+  });
 }
 
 async function refreshShiftHistory() {
@@ -571,6 +698,7 @@ $('detail-content').addEventListener('click', async event => {
 });
 
 function openDetail(id) {
+  if (view === 'list') listScrollTop = document.querySelector('.panel-shell > main').scrollTop;
   view = 'detail';
   detailId = id;
   detailData = null;
@@ -583,13 +711,14 @@ function openDetail(id) {
   $('detail-result').replaceChildren();
   showStatus('detail-feedback');
   showStatus('detail-load-status', 'Cargando evaluación…');
+  $('back-btn').scrollIntoView({block:'start'});
   updateEstimates();
   const op = detailOperation();
   if (op?.state === 'withdrawn') renderWithdrawnDetail(op);
   else loadDetail(id, true);
 }
 
-function backToList() {
+function backToList(restoreScroll = false) {
   view = 'list';
   detailId = null;
   detailData = null;
@@ -600,6 +729,7 @@ function backToList() {
   $('list-view').hidden = false;
   showStatus('operation-status');
   renderList();
+  document.querySelector('.panel-shell > main').scrollTop = restoreScroll ? listScrollTop : 0;
 }
 document.querySelectorAll('.tab').forEach(button => button.addEventListener('click', () => {
   tab = button.dataset.tab;
@@ -607,7 +737,7 @@ document.querySelectorAll('.tab').forEach(button => button.addEventListener('cli
   backToList();
   if (tab === 'history' && !historyItems) loadHistory();
 }));
-$('back-btn').addEventListener('click', backToList);
+$('back-btn').addEventListener('click', () => backToList(true));
 
 function clearCallProgress() {
   $('progress-wrap').hidden = true;
@@ -680,6 +810,7 @@ $('pick-row-btn').addEventListener('click', async () => {
 
 const downloadToggle = $('download-toggle'), downloadMenu = $('download-menu'), downloadButton = $('download-btn');
 function setDownloadMenu(open, restoreFocus = false) {
+  if (open) closeShiftPopover();
   if (downloadMenu.hidden === !open) return;
   downloadMenu.hidden = !open;
   downloadToggle.setAttribute('aria-expanded', String(open));
@@ -706,7 +837,11 @@ document.addEventListener('keydown', event => {
 });
 
 const settingsDialog = $('settings-dialog');
-$('settings-btn').addEventListener('click', () => settingsDialog.showModal());
+$('settings-btn').addEventListener('click', () => {
+  closeShiftPopover();
+  setDownloadMenu(false);
+  settingsDialog.showModal();
+});
 $('settings-close').addEventListener('click', () => settingsDialog.close());
 settingsDialog.addEventListener('click', event => {
   if (event.target === settingsDialog) settingsDialog.close();
@@ -754,6 +889,7 @@ chrome.runtime.onMessage.addListener(message => {
 document.addEventListener('visibilitychange', () => {
   updateEstimates();
   if (document.hidden) {
+    closeShiftPopover();
     clearTimeout(detailTimer);
     detailTimer = null;
   } else if (view === 'detail' && ACTIVE.has(detailData?.status)) loadDetail(detailId);
@@ -763,12 +899,14 @@ async function checkHealth() {
   const label = ENVIRONMENTS[environment].label;
   try {
     const data = await api('/api/health');
-    $('health').style.background = '#00c853';
+    $('health').dataset.state = 'connected';
     const version = String(data.version || '?');
-    $('version').textContent = `${/^v/i.test(version) ? version : `v${version}`} · ${label}`;
+    setShiftText('connection-label', 'Conectado');
+    setShiftText('version', `${/^v/i.test(version) ? version : `v${version}`} · ${label}`);
   } catch {
-    $('health').style.background = '#ff5a5a';
-    $('version').textContent = `${label} · sin conexión`;
+    $('health').dataset.state = 'offline';
+    setShiftText('connection-label', 'Sin conexión');
+    setShiftText('version', label);
   }
 }
 
@@ -808,33 +946,42 @@ async function initFilenameSettings() {
 }
 
 async function initShiftGoalSettings() {
-  const form = $('shift-goal-form'), input = $('shift-goal-input'), save = form.querySelector('button');
-  const status = $('settings-status');
-  function apply(value) {
-    dailyCallGoal = isShiftGoal(value) ? value : DEFAULT_SHIFT_GOAL;
-    input.value = dailyCallGoal;
+  const form = $('shift-goal-form'), goalInput = $('shift-goal-input'), scaleInput = $('shift-scale-input');
+  const save = form.querySelector('button'), status = $('settings-status');
+  function apply(goal, scale) {
+    dailyCallGoal = isShiftGoal(goal) ? goal : DEFAULT_SHIFT_GOAL;
+    dailyCallScaleMax = isShiftScale(scale) ? scale : DEFAULT_SHIFT_VISUAL_MAX;
+    goalInput.value = dailyCallGoal;
+    scaleInput.value = dailyCallScaleMax;
     save.disabled = true;
+    initShiftSegments();
     renderShiftGoal();
   }
-  apply((await chrome.storage.local.get(SHIFT_GOAL_KEY))[SHIFT_GOAL_KEY]);
-  input.disabled = false;
-  const updateSave = () => { save.disabled = !isShiftGoal(input.valueAsNumber) || input.valueAsNumber === dailyCallGoal; };
-  input.addEventListener('input', updateSave);
+  const stored = await chrome.storage.local.get([SHIFT_GOAL_KEY, SHIFT_SCALE_KEY]);
+  apply(stored[SHIFT_GOAL_KEY], stored[SHIFT_SCALE_KEY]);
+  goalInput.disabled = scaleInput.disabled = false;
+  const updateSave = () => {
+    const goal = goalInput.valueAsNumber, scale = scaleInput.valueAsNumber;
+    save.disabled = !isShiftGoal(goal) || !isShiftScale(scale) ||
+      (goal === dailyCallGoal && scale === dailyCallScaleMax);
+  };
+  form.addEventListener('input', updateSave);
   form.addEventListener('submit', async event => {
     event.preventDefault();
-    const value = input.valueAsNumber;
-    if (!isShiftGoal(value) || value === dailyCallGoal) return;
+    const goal = goalInput.valueAsNumber, scale = scaleInput.valueAsNumber;
+    if (save.disabled || !isShiftGoal(goal) || !isShiftScale(scale)) return;
     save.disabled = true;
     try {
-      await chrome.storage.local.set({[SHIFT_GOAL_KEY]:value});
-      apply(value);
-      status.textContent = 'Objetivo guardado.';
+      await chrome.storage.local.set({[SHIFT_GOAL_KEY]:goal, [SHIFT_SCALE_KEY]:scale});
+      apply(goal, scale);
+      status.textContent = 'Ajustes de rendimiento guardados.';
     } catch (error) {
       status.textContent = error.message;
     } finally { updateSave(); }
   });
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'local' && changes[SHIFT_GOAL_KEY]) apply(changes[SHIFT_GOAL_KEY].newValue);
+    const goal = changes[SHIFT_GOAL_KEY], scale = changes[SHIFT_SCALE_KEY];
+    if (area === 'local' && (goal || scale)) apply(goal ? goal.newValue : dailyCallGoal, scale ? scale.newValue : dailyCallScaleMax);
   });
 }
 
@@ -868,7 +1015,10 @@ async function initPanel() {
     port.disconnect();
     cancelDetailLoad();
     stopEstimates();
+    closeShiftPopover();
   }, {once:true});
+  initShiftSegments();
+  initShiftPopover();
   initFilenameSettings().catch(error => { $('settings-status').textContent = error.message; });
   initShiftGoalSettings().catch(error => { $('settings-status').textContent = error.message; });
   checkHealth();
