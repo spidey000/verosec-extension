@@ -1,18 +1,54 @@
 'use strict';
 // Chrome may omit sender.documentId for its native side panel.
 const panelSessionId = crypto.randomUUID();
-const form = document.getElementById('panel-unlock');
+const captureButton = document.getElementById('capture-btn');
+const captureStatus = document.getElementById('capture-status');
+const settingsButton = document.getElementById('capture-settings-btn');
+const settingsDialog = document.getElementById('capture-settings-dialog');
+const settingsClose = document.getElementById('capture-settings-close');
+const form = document.getElementById('capture-settings-form');
 const passwordInput = document.getElementById('panel-password');
 const unlockButton = document.getElementById('panel-unlock-submit');
 const status = document.getElementById('panel-lock-status');
-let checking = false, unlocked = false;
+let checking = false, capturing = false, unlocked = false;
 const unlockMessages = new Map([
   ['pin', 'Contraseña incorrecta.'],
-  ['context', 'Chrome no reconoció este panel. Ciérralo y vuelve a abrirlo (P1).'],
-  ['verification', 'Chrome no pudo verificar la contraseña. Recarga la extensión (P2).'],
-  ['session', 'No se pudo guardar el acceso. Cierra y vuelve a abrir Chrome (P3).'],
+  ['context', 'No se pudo abrir la aplicación.'],
+  ['verification', 'No se pudo abrir la aplicación.'],
+  ['session', 'No se pudo abrir la aplicación.'],
 ]);
-const connectionError = 'No hay comunicación con la extensión. Cierra y vuelve a abrir el panel (P4).';
+const connectionError = 'No se pudo abrir la aplicación.';
+
+settingsButton.addEventListener('click', () => {
+  passwordInput.value = '';
+  status.textContent = '';
+  settingsDialog.showModal();
+  passwordInput.focus();
+});
+settingsClose.addEventListener('click', () => settingsDialog.close());
+settingsDialog.addEventListener('click', event => {
+  if (event.target === settingsDialog) settingsDialog.close();
+});
+
+captureButton.addEventListener('click', async () => {
+  if (capturing) return;
+  capturing = true;
+  captureButton.disabled = true;
+  captureStatus.textContent = 'Capturando…';
+  try {
+    const [tab] = await chrome.tabs.query({active:true, lastFocusedWindow:true});
+    if (!tab?.windowId) throw new Error('No hay una pestaña activa.');
+    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {format:'png'});
+    const filename = `captura-${new Date().toISOString().replace(/[:.]/g, '-')}.png`;
+    await chrome.downloads.download({url:dataUrl, filename});
+    captureStatus.textContent = 'Captura guardada.';
+  } catch {
+    captureStatus.textContent = 'No se pudo capturar esta pestaña.';
+  } finally {
+    capturing = false;
+    captureButton.disabled = false;
+  }
+});
 
 form.addEventListener('submit', async event => {
   event.preventDefault();
@@ -36,6 +72,7 @@ form.addEventListener('submit', async event => {
     return;
   }
   unlocked = true;
+  settingsDialog.close();
   const content = document.getElementById('panel-content').content;
   document.body.replaceChildren(content);
   document.title = 'Verosec';

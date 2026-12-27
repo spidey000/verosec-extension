@@ -76,9 +76,9 @@ body{background:#141417}
 .icon-button:hover:not(:disabled){background:#37373f}
 .icon-button svg,.call-people svg{width:17px;height:17px;flex:none;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
 
-#settings-dialog{width:min(420px,calc(100% - 24px));max-width:none;max-height:calc(100% - 24px);padding:0;overflow:hidden;border:1px solid #414149;border-radius:14px;background:#232327;color:#fff;box-shadow:0 18px 48px #0009}
-#settings-dialog::backdrop{background:#09090bb8}
-#settings-form{display:flex;flex-direction:column;max-height:calc(100dvh - 26px)}
+#settings-dialog,#capture-settings-dialog{width:min(420px,calc(100% - 24px));max-width:none;max-height:calc(100% - 24px);padding:0;overflow:hidden;border:1px solid #414149;border-radius:14px;background:#232327;color:#fff;box-shadow:0 18px 48px #0009}
+#settings-dialog::backdrop,#capture-settings-dialog::backdrop{background:#09090bb8}
+#settings-form,#capture-settings-form{display:flex;flex-direction:column;max-height:calc(100dvh - 26px)}
 .settings-content{min-height:0;overflow:auto;overscroll-behavior:contain;padding:0 12px 10px;overflow-wrap:anywhere}
 .settings-heading{display:flex;align-items:center;justify-content:space-between;flex:none;gap:8px;padding:6px 12px}
 .settings-heading h2{margin:0;font-size:18px}
@@ -146,12 +146,16 @@ body{background:#141417}
 
 .lock-screen{min-height:100vh;display:flex;align-items:flex-start;justify-content:center;padding:24px 12px}
 .lock-card{width:100%;max-width:380px;padding:20px;border:1px solid #41434b;border-radius:14px;background:#22242b;box-shadow:0 12px 30px #0005}
-.lock-icon{display:block;width:52px;height:52px;margin:0 auto 12px}
 .lock-card h1{text-align:center;margin:0 0 20px;font-size:19px}
-.capture-preview{display:grid;gap:7px;margin:0 0 20px;padding:12px;border:1px solid #484950;border-radius:9px;color:#9698a1}
-.capture-preview legend{padding:0 5px;font-weight:600}
-.capture-preview select,.capture-preview button{width:100%;min-width:0;padding:8px;border:1px solid #484950;border-radius:6px;background:#303138;color:#a6a7ad;cursor:default}
-.capture-cursor{display:flex;align-items:center;gap:7px;margin:5px 0}
+.capture-screen{min-height:100vh;display:flex;align-items:flex-start;justify-content:center;padding:24px 12px}
+.capture-card{width:100%;max-width:320px;padding:18px;border:1px solid #41434b;border-radius:14px;background:#22242b;box-shadow:0 12px 30px #0005}
+.capture-header{display:flex;align-items:center;gap:8px;margin-bottom:18px}
+.capture-icon{flex:none;width:36px;height:36px}
+.capture-header h1{flex:1;min-width:0;margin:0;font-size:17px;line-height:1.2;overflow-wrap:anywhere}
+.capture-status{min-height:1.3em;margin:8px 0 0;color:#b4b4bf;font-size:12px;text-align:center}
+#capture-settings-form .settings-content{display:grid;gap:6px}
+#capture-settings-form .settings-content label{font-size:12px}
+#panel-lock-status{min-height:1em;margin:0;color:#ffabb4}
 #panel-unlock{display:grid;gap:8px}
 #panel-password{width:100%;min-width:0;padding:10px;border:1px solid #777982;border-radius:6px;background:#14151a;color:#fff}
 #panel-unlock-submit{padding:10px;border:0;border-radius:6px;background:#d72b3f;color:white;font-weight:700;cursor:pointer}
