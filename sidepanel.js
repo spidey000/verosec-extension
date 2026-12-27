@@ -194,10 +194,10 @@ async function refreshState() {
       showStatus('upload-status');
       showStatus('download-status');
       $('call-metadata').open = false;
+      setDownloadMenu(false);
       showStatus('row-pick-status');
     } else if (state.rowPick && !fresh.rowPick) {
       showStatus('row-pick-status');
-      if (fresh.callMetadata) $('call-metadata').open = true;
     }
     state = fresh;
     renderActive();
@@ -216,42 +216,53 @@ const mediaMessages = {
   'original-tracks-unavailable':'No se pueden obtener todas las pistas originales de este manifiesto.',
 };
 
-function callMetadataRows(fields) {
+const mainCallFields = new Set(['audio_start_time', 'duration', 'personal_name', 'ani', 'dnis']);
+function callMetadataRows(fields, excluded) {
   return Object.entries(CALL_FIELDS)
-    .filter(([key]) => fields?.[key])
+    .filter(([key]) => !excluded?.has(key) && fields?.[key])
     .map(([key,label]) => `<dt>${esc(label)}</dt><dd>${esc(fields[key])}</dd>`).join('');
 }
 
 function renderActive() {
   const active = state.active, text = $('active-text'), job = callJobs.get(active?.tabId);
-  const fields = callMetadataRows(state.callMetadata);
-  $('call-metadata').hidden = !fields;
-  $('call-metadata-fields').innerHTML = fields;
+  const metadata = state.callMetadata;
+  const start = metadata?.audio_start_time ?? '';
+  const stamp = /^(.+?)[ T](\d{2}:\d{2}(?::\d{2})?)$/.exec(start);
+  $('call-date').textContent = (stamp?.[1] ?? start) || '—';
+  $('call-time').textContent = stamp?.[2] ?? '—';
+  const seconds = active?.totalSeconds;
+  $('call-duration').textContent = metadata?.duration ||
+    (Number.isFinite(seconds) && seconds >= 0 ? durationClock(Math.round(seconds)) : '—');
+  $('call-employee').textContent = metadata?.personal_name || '—';
+  $('call-from').textContent = metadata?.ani || '—';
+  $('call-to').textContent = metadata?.dnis || '—';
+  const extension = active?.extension || '.mp4';
+  const details = callMetadataRows(metadata, mainCallFields);
+  const technical = active ? `<dt>Método de extracción</dt><dd>${esc(active.method || '—')}</dd>
+    <dt>Fragmentos</dt><dd>${esc(active.fragments ?? '—')}</dd>
+    <dt>Nombre de archivo</dt><dd>${active.suggestedName ? esc(active.suggestedName + extension) : '—'}</dd>
+    ${active.originalTrackFiles > 1 ? `<dt>Archivos originales</dt><dd>${esc(active.originalTrackFiles)} · solo descarga local</dd>` : ''}` : '';
+  $('call-metadata').hidden = !(technical || details);
+  $('call-metadata-fields').innerHTML = technical + details;
   const picking = Boolean(state.rowPick);
   const pick = $('pick-row-btn');
-  pick.hidden = !active || Boolean(fields);
+  pick.hidden = !active || Boolean(metadata);
   pick.disabled = Boolean(job) || changingRowPick;
   pick.textContent = picking ? 'Cancelar selección' : 'Seleccionar fila';
   $('unmatched-call').hidden = pick.hidden || picking;
   if (picking && !changingRowPick) showStatus('row-pick-status', 'Haz clic en cualquier celda de la fila en Verint. Pulsa Esc para cancelar.');
   const multipleTracks = active?.originalTrackFiles > 1;
-  $('extract-btn').disabled = !active || multipleTracks || Boolean(job) || picking || changingRowPick;
-  $('download-btn').textContent = multipleTracks ? 'Descargar pistas originales' : active?.mixedCapture ? 'Capturar audio de la pestaña' : 'Descargar MP4';
-  $('download-btn').disabled = !active || Boolean(job) || picking || changingRowPick;
+  const blocked = !active || Boolean(job) || picking || changingRowPick;
+  $('extract-btn').disabled = blocked || multipleTracks;
+  $('download-btn').textContent = multipleTracks ? 'Descargar pistas originales' :
+    active?.mixedCapture ? 'Capturar audio de la pestaña' : `Descargar ${extension.slice(1).toUpperCase()}`;
+  $('download-btn').disabled = blocked;
+  $('download-toggle').disabled = blocked;
+  if (blocked) setDownloadMenu(false);
   $('previous-call').disabled = !active || Boolean(job);
-  if (!active) {
-    text.textContent = mediaMessages[state.mediaStatus] ?? mediaMessages.outside;
-    return;
-  }
-  const seconds = Math.round(active.totalSeconds || 0);
-  const duration = seconds ? ` · ${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}` : '';
-  const method = active.method ? `Método: ${active.method} · ` : '';
-  const extension = active.extension || '.mp4';
-  if (multipleTracks) {
-    text.textContent = `${method}${active.originalTrackFiles} archivos originales · descarga local${duration}`;
-    return;
-  }
-  text.textContent = `${method}${active.fragments} fragmentos${duration} · ${active.suggestedName ? `${active.suggestedName}${extension}` : 'nombre manual'}`;
+  text.hidden = Boolean(active) && !multipleTracks;
+  text.textContent = active ? (multipleTracks ? 'Esta llamada tiene varios archivos originales. Descárgalos por separado.' : '') :
+    mediaMessages[state.mediaStatus] ?? mediaMessages.outside;
 }
 
 async function loadHistory() {
@@ -586,8 +597,45 @@ $('pick-row-btn').addEventListener('click', async () => {
   }
 });
 
+const downloadToggle = $('download-toggle'), downloadMenu = $('download-menu'), downloadButton = $('download-btn');
+function setDownloadMenu(open, restoreFocus = false) {
+  if (downloadMenu.hidden === !open) return;
+  downloadMenu.hidden = !open;
+  downloadToggle.setAttribute('aria-expanded', String(open));
+  if (open) downloadButton.focus();
+  else if (restoreFocus && !downloadToggle.disabled) downloadToggle.focus();
+}
+downloadToggle.addEventListener('click', () => setDownloadMenu(downloadMenu.hidden, true));
+downloadToggle.addEventListener('keydown', event => {
+  if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    setDownloadMenu(true);
+  }
+});
+$('call-split').addEventListener('focusout', event => {
+  if (!event.currentTarget.contains(event.relatedTarget)) setDownloadMenu(false);
+});
+document.addEventListener('pointerdown', event => {
+  if (!$('call-split').contains(event.target)) setDownloadMenu(false);
+});
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || downloadMenu.hidden) return;
+  event.preventDefault();
+  setDownloadMenu(false, true);
+});
+
+const settingsDialog = $('settings-dialog');
+$('settings-btn').addEventListener('click', () => settingsDialog.showModal());
+$('settings-close').addEventListener('click', () => settingsDialog.close());
+settingsDialog.addEventListener('click', event => {
+  if (event.target === settingsDialog) settingsDialog.close();
+});
+
 $('extract-btn').addEventListener('click', () => runCallAction(false));
-$('download-btn').addEventListener('click', () => runCallAction(true));
+downloadButton.addEventListener('click', () => {
+  setDownloadMenu(false, true);
+  runCallAction(true);
+});
 $('stop-capture-btn')?.addEventListener('click', async () => {
   const active = state.active;
   if (!active) return;

@@ -1,4 +1,4 @@
-# Verint Audio a Verosec 2.7.0
+# Verint Audio a Verosec 2.8.0
 
 ## Cargar la extensión en Chrome 120 o posterior
 
@@ -11,15 +11,15 @@
 
 1. Abre la llamada en **Verint** y espera a que cargue el reproductor.
 2. Pulsa el icono de la extensión y comprueba que el panel muestra la llamada correcta.
-3. En **Ajustes → Entorno de VeroSec**, elige **Dev** (predeterminado) o **Producción** y pulsa **Guardar entorno**. Los envíos ya preparados conservan su destino.
-4. Revisa **Metadatos de la llamada**. Si corresponde, marca **Llamada previa** y pulsa **Extraer y encolar llamada**.
-5. La extensión descarga y une el audio antes de subirlo a VeroSec. El panel indica el **método de extracción** y avisa cuando se usa un respaldo. Sigue el envío en **En curso** y abre la evaluación desde **Mis llamadas**.
+3. Abre **Ajustes** desde el engranaje de la cabecera. En **Entorno de VeroSec**, elige **Dev** (predeterminado) o **Producción** y pulsa **Guardar entorno**. Los envíos ya preparados conservan su destino.
+4. Revisa **Llamada seleccionada** y, si necesitas más datos, despliega **Más metadatos de la llamada**. Si corresponde, marca **Llamada previa** y pulsa **Extraer y encolar llamada**.
+5. La extensión descarga y une el audio antes de subirlo a VeroSec. **Más metadatos de la llamada** muestra el método de extracción y el panel avisa si se usa un respaldo. Sigue el envío en **En curso** y abre la evaluación desde **Mis llamadas**.
 
 En **Ajustes → Campos del nombre de archivo**, marca los campos que quieres incluir y pulsa **Guardar campos**. De forma predeterminada se usan la hora de inicio y el ANI («Marcado desde»). Si no marcas ninguno o falta uno de los elegidos, el panel pide un nombre. Para DASH, la extensión también puede identificar la fila por la **Fecha/hora** del reproductor si coincide con una sola **Hora de inicio** en la tabla. Pulsar otra fila no cambia los datos de la llamada ya abierta. Los campos elegidos afectan al nombre, no a los metadatos adjuntos.
 
 En **Dev**, VeroSec guarda los metadatos de los nuevos envíos y los muestra en el detalle de la evaluación. **Producción** aún no los guarda. La extensión añade las horas del clic de extracción, del audio listo y del primer envío cuando el servidor confirma que las admite; con un servidor anterior la subida continúa sin esas marcas.
 
-Para guardar el audio sin enviarlo, pulsa **Descargar MP4** en la llamada activa. El archivo se guarda con la extensión del formato detectado (`.mp4`, `.mp3`, `.wav`, `.aac`, `.ogg`, `.webm`, `.ts`, etc.). También puedes volver a descargar una grabación guardada desde **Mis llamadas**. El límite de 50 MiB se aplica al envío a Verosec, no a la descarga local. La extensión no admite archivos de entrada del disco; para subir un audio que ya tienes, usa la web de VeroSec.
+Para guardar el audio sin enviarlo, abre el desplegable a la derecha de **Extraer y encolar llamada** y elige **Descargar MP4** (o el formato que indique). También puedes volver a descargar una grabación guardada desde **Mis llamadas**. El límite de 50 MiB se aplica al envío a Verosec, no a la descarga local. La extensión no admite archivos de entrada del disco; para subir un audio que ya tienes, usa la web de VeroSec.
 
 **Mis llamadas** e **Histórico** muestran solo el entorno seleccionado. El histórico compartido se carga al abrir la pestaña y muestra las últimas 50 evaluaciones; las API actuales no ofrecen cursor. En Dev, **Hasta el resultado** incluye cola y procesamiento. El detalle separa ese plazo del tiempo de ejecución de la evaluación y muestra las llamadas de referencia cuando el servidor las informa. Una estimación vencida no significa que la evaluación haya terminado. Si Producción no confirma una subida, comprueba el histórico antes de repetirla: la extensión no reenvía automáticamente las subidas con resultado incierto.
 
