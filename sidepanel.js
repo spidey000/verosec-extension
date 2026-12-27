@@ -359,7 +359,6 @@ async function refreshState() {
       clearCallProgress();
       showStatus('upload-status');
       showStatus('download-status');
-      $('call-metadata').open = false;
       setDownloadMenu(false);
       showStatus('row-pick-status');
     } else if (state.rowPick && !fresh.rowPick) {
@@ -384,10 +383,9 @@ const mediaMessages = {
   'original-tracks-unavailable':'No se pueden obtener todas las pistas originales de este manifiesto.',
 };
 
-const mainCallFields = new Set(['audio_start_time', 'duration', 'personal_name', 'ani', 'dnis']);
-function callMetadataRows(fields, excluded) {
+function callMetadataRows(fields) {
   return Object.entries(CALL_FIELDS)
-    .filter(([key]) => !excluded?.has(key) && fields?.[key])
+    .filter(([key]) => fields?.[key])
     .map(([key,label]) => `<dt>${esc(label)}</dt><dd>${esc(fields[key])}</dd>`).join('');
 }
 
@@ -402,16 +400,7 @@ function renderActive() {
   $('call-duration').textContent = metadata?.duration ||
     (Number.isFinite(seconds) && seconds >= 0 ? durationClock(Math.round(seconds)) : '—');
   $('call-employee').textContent = metadata?.personal_name || '—';
-  $('call-from').textContent = metadata?.ani || '—';
-  $('call-to').textContent = metadata?.dnis || '—';
   const extension = active?.extension || '.mp4';
-  const details = callMetadataRows(metadata, mainCallFields);
-  const technical = active ? `<dt>Método de extracción</dt><dd>${esc(active.method || '—')}</dd>
-    <dt>Fragmentos</dt><dd>${esc(active.fragments ?? '—')}</dd>
-    <dt>Nombre de archivo</dt><dd>${active.suggestedName ? esc(active.suggestedName + extension) : '—'}</dd>
-    ${active.originalTrackFiles > 1 ? `<dt>Archivos originales</dt><dd>${esc(active.originalTrackFiles)} · solo descarga local</dd>` : ''}` : '';
-  $('call-metadata').hidden = !(technical || details);
-  $('call-metadata-fields').innerHTML = technical + details;
   const picking = Boolean(state.rowPick);
   const pick = $('pick-row-btn');
   pick.hidden = !active || Boolean(metadata);
