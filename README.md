@@ -17,8 +17,8 @@ Para preparar un release, ejecuta `node scripts/package-release.mjs /ruta/al/dir
 1. Abre la llamada en **Verint** y espera a que cargue el reproductor.
 2. Pulsa el icono de la extensión y comprueba que el panel muestra la llamada correcta.
 3. Abre **Ajustes** desde el engranaje de la cabecera. En **Entorno de VeroSec**, elige **Dev** (predeterminado) o **Producción** y pulsa **Guardar entorno**. Los envíos ya preparados conservan su destino.
-4. Revisa **Llamada seleccionada** y, si necesitas más datos, despliega **Más metadatos de la llamada**. Si corresponde, marca **Llamada previa** y pulsa **Extraer y encolar llamada**.
-5. La extensión descarga y une el audio antes de subirlo a VeroSec. **Más metadatos de la llamada** muestra el método de extracción y el panel avisa si se usa un respaldo. Sigue el envío en **En curso** y abre la evaluación desde **Mis llamadas**.
+4. Revisa **Llamada seleccionada**. Si corresponde, marca **Llamada previa** y pulsa **Extraer y encolar llamada**.
+5. La extensión descarga y une el audio antes de subirlo a VeroSec. El panel avisa si se usa un respaldo durante la extracción. Sigue el envío en **En curso** y, desde **Mis llamadas**, abre **Metadatos de la llamada** en el detalle de la evaluación para consultar los números guardados.
 
 En **Ajustes → Campos del nombre de archivo**, marca los campos que quieres incluir y pulsa **Guardar campos**. De forma predeterminada se usan **Hora de inicio**, **Duración de interacción** y **Empleado**, en ese orden. Al actualizar, las preferencias guardadas se conservan. Si no marcas ninguno o falta uno de los elegidos, el panel pide un nombre. Para DASH, la extensión también puede identificar la fila por la **Fecha/hora** del reproductor si coincide con una sola **Hora de inicio** en la tabla. Pulsar otra fila no cambia los datos de la llamada ya abierta. Los campos elegidos afectan al nombre, no a los metadatos adjuntos.
 
