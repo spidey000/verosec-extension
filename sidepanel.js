@@ -25,6 +25,23 @@ function statusBadge(status) {
   return `<span class="badge badge-${color}">${spinner ? '<span class="spinner"></span>' : ''}${esc(STATUS_LABELS[status] || labels[status] || status || 'Desconocido')}</span>`;
 }
 function timestamped(text){const source=String(text??''),p=/\[(\d{2}):([0-5]\d)\]/g;let html='',last=0,m;while((m=p.exec(source))!==null){html+=esc(source.slice(last,m.index));const sec=Number(m[1])*60+Number(m[2]);html+=`<button type="button" class="timestamp" data-seek="${sec}">[${m[1]}:${m[2]}]</button>`;last=p.lastIndex;}return html+esc(source.slice(last));}
+const commentLabels = {sumario:'Sumario', resumen:'Resumen', razones:'Razones'};
+function renderComment(comment) {
+  const section = (key, body) => {
+    const text = body.trim();
+    return text ? `<div class="comment-part comment-${key}"><strong>${commentLabels[key]}:</strong> ${timestamped(text)}</div>` : '';
+  };
+  const tags = /\[(SUMARIO|RESUMEN|RAZONES)\]([\s\S]*?)\[\/\1\]/gi;
+  const tagged = Object.fromEntries(Array.from(comment.matchAll(tags), ([, key, body]) => [key.toLowerCase(), body]));
+  if (Object.keys(tagged).length) {
+    return Object.keys(commentLabels).map(key => section(key, tagged[key] ?? '')).join('');
+  }
+  const headings = [...comment.matchAll(/\b(Sumario|Resumen|Razones):/gi)];
+  if (!headings.length) return timestamped(comment);
+  const intro = timestamped(comment.slice(0, headings[0].index).trim());
+  return intro + headings.map(([label, key], index) => section(key.toLowerCase(),
+    comment.slice(headings[index].index + label.length, headings[index+1]?.index))).join('');
+}
 async function api(path, options = {}) {
   const response = await fetch(API + path, {cache:'no-store', ...options});
   const data = await response.json().catch(() => ({}));
@@ -78,22 +95,24 @@ function updateEstimates() {
     return;
   }
   const visible = view === 'detail' ? $('detail-state') : $('eval-list'), now = Date.now();
-  let counting = false;
-  for (const timer of visible.querySelectorAll('[data-deadline], [data-started]')) {
+  const timers = visible.querySelectorAll('[data-deadline], [data-started]');
+  for (const timer of timers) {
     let text;
     if (timer.dataset.started !== undefined) {
       text = durationClock(Math.max(0, Math.floor((now - Number(timer.dataset.started)) / 1000)));
-      counting = true;
     } else {
       const remaining = Math.ceil((Number(timer.dataset.deadline) - now) / 1000);
       timer.classList.toggle('overdue', remaining <= 0);
-      text = remaining > 0 ? `≈ ${durationClock(remaining)}` : 'Estimación superada';
-      counting ||= remaining > 0;
+      if (remaining > 0) text = `≈ ${durationClock(remaining)}`;
+      else {
+        const late = Math.abs(remaining);
+        text = `Estimación superada ${late ? '-' : ''}${late < 60 ? `${late}s` : durationClock(late)}`;
+      }
     }
     if (timer.textContent !== text) timer.textContent = text;
   }
-  if (counting && estimateTimer === null) estimateTimer = setInterval(updateEstimates, 1000);
-  else if (!counting) stopEstimates();
+  if (timers.length && estimateTimer === null) estimateTimer = setInterval(updateEstimates, 1000);
+  else if (!timers.length) stopEstimates();
 }
 
 function operationButton(op, action, label) {
@@ -277,7 +296,21 @@ async function loadHistory() {
   }
 }
 function parseEvaluation(d){let v=d.evaluation??d.evaluation_json??null;if(typeof v==='string'){try{v=JSON.parse(v);}catch{v=null;}}return v&&typeof v==='object'?v:null;}function parseSegments(d){let v=d.transcript_segments??null;if(typeof v==='string'){try{v=JSON.parse(v);}catch{v=null;}}return Array.isArray(v)?v:[];}function audioUrl(d){if(d.audio_url){try{return new URL(d.audio_url,API).href;}catch{}}if(d.stored_name)return API+'/api/recordings/'+encodeURIComponent(d.stored_name);return'';}
-function renderFields(ev){const f=ev.campos||{};return FIELD_ORDER.filter(k=>Object.prototype.hasOwnProperty.call(f,k)).map(k=>{const x=f[k],a=x&&typeof x==='object'?(x.respuesta??'—'):(x??'—'),j=x&&typeof x==='object'?(x.justificacion||''):'',ok=a==='Sí'||a==='Cierre imperativo'||a==='Cierre suave',ko=a==='No'||a==='No lanza cierre',c=ok?'ok':ko?'ko':'neutral';return`<details class="field"><summary><span class="field-name">${esc(FIELD_LABELS[k]||k)}</span><span class="field-value ${c}">${esc(a)}</span></summary><div class="justification">${j?timestamped(j):'Sin explicación disponible.'}</div></details>`;}).join('');}
+function renderFields(ev) {
+  const fields = ev.campos;
+  return FIELD_ORDER.filter(key => Object.hasOwn(fields, key)).map(key => {
+    const field = fields[key], structured = field && typeof field === 'object';
+    const answer = (structured ? field.respuesta : field) ?? '—';
+    const justification = structured ? field.justificacion : '';
+    const isExplanation = key === '18.1';
+    const expandedText = isExplanation ?
+      [answer !== '—' && answer, justification !== answer && justification].filter(Boolean).join('\n\n') : justification;
+    const label = isExplanation ? (expandedText ? 'Ver explicación' : '—') : answer;
+    const color = ['Sí','Cierre imperativo','Cierre suave'].includes(label) ? 'ok' :
+      ['No','No lanza cierre'].includes(label) ? 'ko' : 'neutral';
+    return `<details class="field"><summary><span class="field-name">${esc(FIELD_LABELS[key])}</span><span class="field-value ${color}">${esc(label)}</span></summary><div class="justification">${expandedText ? timestamped(expandedText) : 'Sin explicación disponible.'}</div></details>`;
+  }).join('');
+}
 function renderSegments(segs){if(!segs.length)return'';return`<details class="section"><summary><strong>Transcripción</strong></summary><div style="margin-top:8px">${segs.map(s=>{const st=Number(s.start)||0,op=s.speaker==='SPEAKER_OPERADOR',sp=op?'Operador':s.speaker==='SPEAKER_CLIENTE'?'Cliente':'Sin identificar',tm=`${String(Math.floor(st/60)).padStart(2,'0')}:${String(Math.floor(st%60)).padStart(2,'0')}`;return`<button type="button" class="segment" data-seek="${st}"><span class="segment-meta"><span class="${op?'speaker-op':'speaker-cl'}">${sp}</span> · ${s.timestamp_estimated?'≈ ':''}${tm}</span>${esc(s.text||'')}</button>`;}).join('')}</div></details>`;}
 function detailOperation() {
   return state.operations.find(op => String(op.evaluationId) === detailId);
@@ -327,7 +360,7 @@ function renderDetail(d) {
   const fields = callMetadataRows(d.call_metadata);
   if (fields) markup += `<details class="section"><summary>Metadatos de la llamada</summary><dl class="metadata-list">${fields}</dl></details>`;
   if (ev?.campos) markup += `<section class="section"><h3>Evaluación</h3><div>${renderFields(ev)}</div></section>`;
-  if (ev?.comentario) markup += `<section class="section"><h3>Comentario</h3><div class="comment">${timestamped(ev.comentario)}</div></section>`;
+  if (ev?.comentario) markup += `<section class="section"><h3>Comentario</h3><div class="comment">${renderComment(String(ev.comentario))}</div></section>`;
   if (segs.length) markup += renderSegments(segs);
   else if (d.transcript_labeled) markup += `<details class="section"><summary><strong>Transcripción</strong></summary><div class="justification" style="margin-top:8px">${esc(d.transcript_labeled)}</div></details>`;
   markup += `<div class="actions">
