@@ -77,6 +77,10 @@ header h1{min-width:0;overflow-wrap:anywhere}
 .download-menu button{max-width:100%;min-height:36px;padding:6px 10px;border:0;border-radius:5px;background:none;color:#fff;text-align:left;overflow-wrap:anywhere}
 .download-menu button:hover,.download-menu button:focus-visible{background:#3a3a43}
 .tabs .tab{min-width:0;overflow-wrap:anywhere}
+.comment-part:not(:first-child){margin-top:8px}
+.comment-sumario{color:#fff}
+.comment-resumen{color:#d8b4fe}
+.comment-razones{color:#ff5a5a}
 @media(max-width:290px){
   header,main{padding-inline:9px}
   .selected-call{padding:10px}
