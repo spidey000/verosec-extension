@@ -31,7 +31,7 @@ test('antes del turno y los primeros 30 min no se asigna un color de ritmo', () 
   assert.deepEqual(progress(calls(9), '2026-01-21T07:59:59Z'), {completed:0, projected:null, tone:'neutral', phase:'before'});
   assert.deepEqual(progress(calls(9), '2026-01-21T08:25:00Z'), {completed:9, projected:null, tone:'neutral', phase:'working'});
   assert.equal(progress(calls(9), '2026-01-21T08:30:00Z').projected, 144);
-  assert.equal(progress(calls(70), '2026-01-21T08:25:00Z').tone, 'green');
+  assert.equal(progress(calls(65), '2026-01-21T08:25:00Z').tone, 'green');
 });
 
 test('la pausa de comida no consume tiempo de trabajo y la previsión se reanuda a las 15:00', () => {
@@ -48,7 +48,7 @@ test('al cierre se cuentan más de 50 confirmadas, sin retiradas, duplicadas ni 
     {evaluationId:71,createdAt:Date.parse('2026-07-14T16:00:00Z')},
     {evaluationId:72,createdAt:Date.parse('2026-07-14T06:59:59Z')},
     {evaluationId:73,createdAt:Date.parse('2026-07-13T10:00:00Z')});
-  assert.deepEqual(progress(operations, '2026-07-14T16:01:00Z'), {completed:69, projected:69, tone:'yellow', phase:'after'});
+  assert.deepEqual(progress(operations, '2026-07-14T16:01:00Z'), {completed:69, projected:69, tone:'green', phase:'after'});
 });
 
 test('histórico completo de más de 200 evaluaciones: incluye otras instalaciones y no duplica Mis llamadas', async () => {
@@ -81,7 +81,7 @@ test('la lista antigua no se considera completa si se agota dentro del mismo dí
 });
 
 test('el ajuste acepta objetivos enteros positivos dentro del límite del campo', () => {
-  assert.equal(goal,70);
+  assert.equal(goal,65);
   for (const value of [1,70,100,9999]) assert.equal(isShiftGoal(value),true);
   for (const value of [0,-5,2.5,NaN,10000,'70',undefined]) assert.equal(isShiftGoal(value),false);
 });
@@ -109,9 +109,9 @@ test('a las 13:00 de Madrid, 42/70 equivale a +7 y ETA 16:40', () => {
 test('la comida congela las esperadas pero cuenta altas y actualiza la ETA', () => {
   const operations = calls(43);
   operations.push({evaluationId:44,createdAt:Date.parse('2026-01-21T13:15:00Z')});
-  const opening = analytics(operations,'2026-01-21T13:00:00Z');
-  const lunch = analytics(operations,'2026-01-21T13:15:00Z');
-  const resumed = analytics(operations,'2026-01-21T14:00:00Z');
+  const opening = analytics(operations,'2026-01-21T13:00:00Z',70);
+  const lunch = analytics(operations,'2026-01-21T13:15:00Z',70);
+  const resumed = analytics(operations,'2026-01-21T14:00:00Z',70);
   for (const a of [opening,lunch,resumed]) {
     assert.equal(a.worked,5 * 3600);
     assert.equal(a.expected,43);
@@ -130,11 +130,11 @@ test('la comida congela las esperadas pero cuenta altas y actualiza la ETA', () 
 test('la ETA respeta las 14:00 y 18:00 exactas, la pausa y el límite de cierre', () => {
   const time = '2026-01-21T12:00:00Z';
   for (const [count, text] of [[56,'14:00'],[55,'15:06'],[35,'18:00']]) {
-    assert.deepEqual({...analytics(calls(count),time).eta},{kind:'projected',text});
+    assert.deepEqual({...analytics(calls(count),time,70).eta},{kind:'projected',text});
   }
-  const projectedOutside = analytics(calls(34),time);
+  const projectedOutside = analytics(calls(34),time,70);
   assert.deepEqual({...projectedOutside.eta},{kind:'outside',text:'Fuera del turno'});
-  const closed = analytics(calls(69),'2026-01-21T17:00:00Z');
+  const closed = analytics(calls(69),'2026-01-21T17:00:00Z',70);
   assert.equal(closed.worked,8 * 3600);
   assert.equal(closed.expected,70);
   assert.equal(closed.projected,69);
@@ -252,7 +252,7 @@ test('el histórico normaliza calidad y no supone que una duración numérica es
 });
 
 test('la escala visual tiene un valor inicial y rango independientes del objetivo', () => {
-  assert.equal(scaleMax,100);
+  assert.equal(scaleMax,65);
   for (const value of [10,80,100,150,200]) assert.equal(isShiftScale(value),true);
   for (const value of [1,9,10.5,201,'100',undefined,NaN,Infinity]) assert.equal(isShiftScale(value),false);
   assert.equal(isShiftGoal(1),true);
