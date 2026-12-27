@@ -874,45 +874,27 @@ async function checkHealth() {
   }
 }
 
-async function initFilenameSettings() {
-  const form = $('filename-form'), options = $('filename-options'), save = form.querySelector('button');
-  let saved = await selectedFilenameFields();
-  const status = $('settings-status');
+async function initSettings() {
+  const form = $('settings-form'), fields = $('settings-fields'), save = $('settings-save');
+  const picker = $('environment'), status = $('settings-status');
+  const goalInput = $('shift-goal-input'), scaleInput = $('shift-scale-input'), visibleInput = $('shift-visible-input');
+  const options = $('filename-options');
+  const stored = await chrome.storage.local.get([FILENAME_FIELDS_KEY, SHIFT_GOAL_KEY, SHIFT_SCALE_KEY, SHIFT_VISIBILITY_KEY]);
+  let filenameFields = normalizeFilenameFields(stored[FILENAME_FIELDS_KEY]);
   for (const [key,label] of Object.entries(CALL_FIELDS)) {
-    const row = document.createElement('label'), box = document.createElement('input');
+    const row = document.createElement('label'), box = document.createElement('input'), badge = document.createElement('span');
+    row.className = 'settings-row settings-toggle';
     box.type = 'checkbox';
+    box.setAttribute('role','switch');
     box.name = 'filenameField';
     box.value = key;
-    box.checked = saved.includes(key);
-    row.append(box, label);
+    box.checked = filenameFields.includes(key);
+    badge.className = 'settings-switch';
+    badge.setAttribute('aria-hidden','true');
+    row.append(label, box, badge);
     options.append(row);
   }
-  $('filename-fields').disabled = false;
-  const chosen = () => new FormData(form).getAll('filenameField');
-  const updateSave = () => {
-    const fields = chosen();
-    save.disabled = fields.length === saved.length && fields.every((key,index) => key === saved[index]);
-  };
-  form.addEventListener('change', updateSave);
-  form.addEventListener('submit', async event => {
-    event.preventDefault();
-    const fields = chosen();
-    save.disabled = true;
-    try {
-      await chrome.storage.local.set({[FILENAME_FIELDS_KEY]:fields});
-      saved = fields;
-      status.textContent = 'Campos guardados.';
-      refreshState();
-    } catch (error) {
-      status.textContent = error.message;
-    } finally { updateSave(); }
-  });
-}
-
-async function initShiftGoalSettings() {
-  const form = $('shift-goal-form'), goalInput = $('shift-goal-input'), scaleInput = $('shift-scale-input');
-  const visibleInput = $('shift-visible-input'), save = form.querySelector('button'), status = $('settings-status');
-  function apply(goal, scale, visible) {
+  function applyTracker(goal, scale, visible) {
     const wasVisible = showShiftTracker;
     dailyCallGoal = isShiftGoal(goal) ? goal : DEFAULT_SHIFT_GOAL;
     dailyCallScaleMax = isShiftScale(scale) ? scale : DEFAULT_SHIFT_VISUAL_MAX;
@@ -920,7 +902,6 @@ async function initShiftGoalSettings() {
     goalInput.value = dailyCallGoal;
     scaleInput.value = dailyCallScaleMax;
     visibleInput.checked = showShiftTracker;
-    save.disabled = true;
     $('shift-goal').hidden = !showShiftTracker;
     if (showShiftTracker) {
       initShiftSegments();
@@ -928,34 +909,66 @@ async function initShiftGoalSettings() {
       if (!wasVisible) refreshShiftHistory();
     } else closeShiftPopover();
   }
-  const stored = await chrome.storage.local.get([SHIFT_GOAL_KEY, SHIFT_SCALE_KEY, SHIFT_VISIBILITY_KEY]);
-  apply(stored[SHIFT_GOAL_KEY], stored[SHIFT_SCALE_KEY], stored[SHIFT_VISIBILITY_KEY]);
-  goalInput.disabled = scaleInput.disabled = visibleInput.disabled = false;
-  const updateSave = () => {
-    const goal = goalInput.valueAsNumber, scale = scaleInput.valueAsNumber;
-    save.disabled = !isShiftGoal(goal) || !isShiftScale(scale) ||
-      (goal === dailyCallGoal && scale === dailyCallScaleMax && visibleInput.checked === showShiftTracker);
-  };
-  form.addEventListener('input', updateSave);
+  function pendingSettings() {
+    const changes = {};
+    if (picker.value !== environment) changes.environment = picker.value;
+    if (goalInput.valueAsNumber !== dailyCallGoal) changes[SHIFT_GOAL_KEY] = goalInput.valueAsNumber;
+    if (scaleInput.valueAsNumber !== dailyCallScaleMax) changes[SHIFT_SCALE_KEY] = scaleInput.valueAsNumber;
+    if (visibleInput.checked !== showShiftTracker) changes[SHIFT_VISIBILITY_KEY] = visibleInput.checked;
+    const chosen = new FormData(form).getAll('filenameField');
+    if (chosen.length !== filenameFields.length || chosen.some(key => !filenameFields.includes(key))) {
+      changes[FILENAME_FIELDS_KEY] = chosen;
+    }
+    return changes;
+  }
+  function updateSave() {
+    save.disabled = fields.disabled || !form.checkValidity() || !Object.keys(pendingSettings()).length;
+  }
+  picker.value = environment;
+  applyTracker(stored[SHIFT_GOAL_KEY], stored[SHIFT_SCALE_KEY], stored[SHIFT_VISIBILITY_KEY]);
+  fields.disabled = false;
+  form.addEventListener('input', () => {
+    status.textContent = '';
+    updateSave();
+  });
   form.addEventListener('submit', async event => {
     event.preventDefault();
-    const goal = goalInput.valueAsNumber, scale = scaleInput.valueAsNumber;
-    if (save.disabled || !isShiftGoal(goal) || !isShiftScale(scale)) return;
-    save.disabled = true;
+    if (save.disabled) return;
+    const changes = pendingSettings();
+    fields.disabled = save.disabled = true;
     try {
-      const visible = visibleInput.checked;
-      await chrome.storage.local.set({[SHIFT_GOAL_KEY]:goal, [SHIFT_SCALE_KEY]:scale, [SHIFT_VISIBILITY_KEY]:visible});
-      apply(goal, scale, visible);
-      status.textContent = 'Ajustes de rendimiento guardados.';
+      await chrome.storage.local.set(changes);
+      if (changes.environment) return; // Reload after the batch is persisted.
+      if (changes[FILENAME_FIELDS_KEY]) {
+        filenameFields = changes[FILENAME_FIELDS_KEY];
+        refreshState();
+      }
+      status.textContent = 'Ajustes guardados.';
     } catch (error) {
       status.textContent = error.message;
-    } finally { updateSave(); }
+    } finally {
+      fields.disabled = false;
+      updateSave();
+    }
   });
   chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local') return;
+    if (changes.environment) {
+      location.reload();
+      return;
+    }
     const goal = changes[SHIFT_GOAL_KEY], scale = changes[SHIFT_SCALE_KEY], visible = changes[SHIFT_VISIBILITY_KEY];
-    if (area === 'local' && (goal || scale || visible)) {
-      apply(goal ? goal.newValue : dailyCallGoal, scale ? scale.newValue : dailyCallScaleMax,
+    if (goal || scale || visible) {
+      const draftGoal = goalInput.value, draftScale = scaleInput.value, draftVisible = visibleInput.checked;
+      const goalEdited = !goal && goalInput.valueAsNumber !== dailyCallGoal;
+      const scaleEdited = !scale && scaleInput.valueAsNumber !== dailyCallScaleMax;
+      const visibilityEdited = !visible && draftVisible !== showShiftTracker;
+      applyTracker(goal ? goal.newValue : dailyCallGoal, scale ? scale.newValue : dailyCallScaleMax,
         visible ? visible.newValue : showShiftTracker);
+      if (goalEdited) goalInput.value = draftGoal;
+      if (scaleEdited) scaleInput.value = draftScale;
+      if (visibilityEdited) visibleInput.checked = draftVisible;
+      updateSave();
     }
   });
 }
@@ -963,28 +976,6 @@ async function initShiftGoalSettings() {
 async function initPanel() {
   environment = await selectedEnvironment();
   API = ENVIRONMENTS[environment].origin;
-  const picker = $('environment'), form = $('environment-form');
-  const save = form.querySelector('button');
-  picker.value = environment;
-  picker.disabled = false;
-  $('environment-origin').textContent = API;
-  picker.addEventListener('change', () => {
-    save.disabled = picker.value === environment;
-    $('environment-origin').textContent = ENVIRONMENTS[picker.value].origin;
-  });
-  form.addEventListener('submit', async event => {
-    event.preventDefault();
-    save.disabled = true;
-    try {
-      await chrome.storage.local.set({environment:picker.value});
-    } catch (error) {
-      $('settings-status').textContent = error.message;
-      save.disabled = false;
-    }
-  });
-  chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'local' && changes.environment) location.reload();
-  });
   const port = chrome.runtime.connect({name:`verosec-panel:${panelSessionId}`});
   window.addEventListener('pagehide', () => {
     port.disconnect();
@@ -993,8 +984,7 @@ async function initPanel() {
     closeShiftPopover();
   }, {once:true});
   initShiftPopover();
-  initFilenameSettings().catch(error => { $('settings-status').textContent = error.message; });
-  initShiftGoalSettings().catch(error => { $('settings-status').textContent = error.message; });
+  initSettings().catch(error => { $('settings-status').textContent = error.message; });
   checkHealth();
   setInterval(checkHealth, 30000);
   if (tab === 'history') loadHistory();

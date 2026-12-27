@@ -72,43 +72,52 @@
       </button>
   </header>
   <dialog id="settings-dialog" aria-labelledby="settings-title">
-    <div class="settings-content">
+    <form id="settings-form">
       <div class="settings-heading">
         <h2 id="settings-title">Ajustes</h2>
         <button id="settings-close" class="icon-button" type="button" aria-label="Cerrar ajustes" autofocus>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
         </button>
       </div>
-      <form id="environment-form">
-        <label for="environment">Entorno de VeroSec</label>
-        <select id="environment" disabled>
-          <option value="dev">Dev</option>
-          <option value="production">Producción</option>
-        </select>
-        <button class="secondary" type="submit" disabled>Guardar entorno</button>
-        <p id="environment-origin" class="small muted"></p>
-        <p class="small muted">El cambio solo afecta a los nuevos envíos. Los ya preparados conservan su destino.</p>
-      </form>
-      <form id="shift-goal-form">
-        <label for="shift-goal-input">Objetivo diario de llamadas</label>
-        <input id="shift-goal-input" type="number" min="1" max="9999" step="1" required disabled>
-        <label for="shift-scale-input">Máximo de la barra de progreso (llamadas)</label>
-        <input id="shift-scale-input" type="number" min="10" max="200" step="1" required disabled>
-        <label class="shift-visibility"><input id="shift-visible-input" type="checkbox" disabled> Mostrar estadísticas y progreso diarios</label>
-        <button class="secondary" type="submit" disabled>Guardar ajustes de rendimiento</button>
-        <p class="small muted">Cada segmento representa una llamada. La escala no modifica el objetivo.</p>
-        <p class="small muted">Turno 09:00–18:00 (Madrid), comida 14:00–15:00. Cuenta el Histórico y Mis llamadas del entorno seleccionado, sin duplicados.</p>
-      </form>
-      <form id="filename-form">
-        <fieldset id="filename-fields" disabled>
-          <legend>Campos del nombre de archivo</legend>
-          <p class="small muted">Se usan en el orden de esta lista. Si falta un campo elegido o no eliges ninguno, se pide un nombre.</p>
-          <div id="filename-options"></div>
+      <div class="settings-content">
+        <fieldset id="settings-fields" disabled>
+          <div id="environment-settings">
+            <div class="settings-row">
+              <label for="environment">Entorno de VeroSec</label>
+              <select id="environment">
+                <option value="dev">Dev</option>
+                <option value="production">Producción</option>
+              </select>
+            </div>
+            <p class="settings-help">Solo afecta a nuevos envíos.</p>
+          </div>
+          <div id="shift-goal-settings">
+            <label class="settings-row settings-toggle">
+              <span>Mostrar estadísticas y progreso diarios</span>
+              <input id="shift-visible-input" type="checkbox" role="switch">
+              <span class="settings-switch" aria-hidden="true"></span>
+            </label>
+            <div class="settings-row">
+              <label for="shift-goal-input">Objetivo diario (llamadas)</label>
+              <input id="shift-goal-input" type="number" min="1" max="9999" step="1" required>
+            </div>
+            <div class="settings-row">
+              <label for="shift-scale-input">Escala de la barra (llamadas)</label>
+              <input id="shift-scale-input" type="number" min="10" max="200" step="1" required>
+            </div>
+          </div>
+          <fieldset id="filename-fields">
+            <legend>Campos del nombre de archivo</legend>
+            <div id="filename-options"></div>
+            <p class="settings-help">Si falta un campo elegido o no eliges ninguno, se pide un nombre.</p>
+          </fieldset>
         </fieldset>
-        <button class="secondary" type="submit" disabled>Guardar campos</button>
-      </form>
-      <p id="settings-status" class="status-line" role="status"></p>
-    </div>
+      </div>
+      <footer class="settings-actions">
+        <p id="settings-status" class="status-line" role="status"></p>
+        <button id="settings-save" class="secondary" type="submit" disabled>Guardar ajustes</button>
+      </footer>
+    </form>
   </dialog>
   <main>
     <section class="card selected-call" aria-labelledby="selected-call-heading">
