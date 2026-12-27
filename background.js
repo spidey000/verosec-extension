@@ -1,4 +1,4 @@
-importScripts('environments.js', 'call-metadata.js');
+importScripts('environments.js', 'call-metadata.js', 'panel-access.js');
 const DB_NAME='verosec-extension',STORE='operations',DOWNLOADS='temporary-downloads',MAX_UPLOAD=50*1024*1024;
 const ACTIVE=new Set(['uploaded','transcribing','transcribed','evaluating','queued','pending']);
 const busyTabs=new Set(), panels=new Set(), playerEvents=new Map(), pageOrders=new Map(), pendingCaptures=new Map();
@@ -1262,10 +1262,38 @@ function serializePlayerEvent(tabId, callback) {
 }
 const PLAYER_MESSAGES = new Set(['verint-ready','verint-selection','verint-manifest','verint-manifest-error','verint-auth','verint-metadata','verint-media','verint-media-ended','verint-row-picked']);
 
+async function verifyPanelPassword(password) {
+  if (typeof password !== 'string' || password.length !== 4 || !/^[0-9]{4}$/.test(password)) return false;
+  const config = globalThis.VEROSEC_PANEL_ACCESS;
+  if (!config || config.salt?.length !== 16 || config.hash?.length !== 32) return false;
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const result = new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2', hash:'SHA-256', salt:config.salt, iterations:600000}, key, 256));
+  let difference = 0;
+  for (let i = 0; i < result.length; i++) difference |= result[i] ^ config.hash[i];
+  return difference === 0;
+}
+const panelSessionKey = documentId => `panel-unlocked:${documentId}`;
+async function authorizePanel(message, sender) {
+  if (sender.id !== chrome.runtime.id || !sender.documentId) throw new Error('Panel bloqueado.');
+  const key = panelSessionKey(sender.documentId);
+  if (message.type === 'UNLOCK_PANEL') {
+    if (!await verifyPanelPassword(message.password)) return {error:'Contraseña incorrecta.'};
+    await chrome.storage.session.set({[key]:true});
+    return {ok:true};
+  }
+  if (message.type === 'LOCK_PANEL') {
+    await chrome.storage.session.remove(key);
+    for (const port of panels) if (port.sender.documentId === sender.documentId) port.disconnect();
+    return {ok:true};
+  }
+  if ((await chrome.storage.session.get(key))[key] !== true) throw new Error('Panel bloqueado.');
+  return panelAction(message);
+}
+
 chrome.runtime.onMessage.addListener((message,sender,sendResponse) => {
   if (!message || message.target === 'offscreen') return;
   if (sender.url === chrome.runtime.getURL('sidepanel.html')) {
-    panelAction(message).then(sendResponse, error => sendResponse({error:error.message}));
+    authorizePanel(message, sender).then(sendResponse, error => sendResponse({error:error.message}));
     return true;
   }
   if (sender.tab?.id != null && isVerintPage(sender.tab.url)) {
@@ -1280,12 +1308,21 @@ chrome.runtime.onMessage.addListener((message,sender,sendResponse) => {
 });
 chrome.runtime.onConnect.addListener(port => {
   if (port.name !== 'verosec-panel' || port.sender?.url !== chrome.runtime.getURL('sidepanel.html')) return;
-  panels.add(port);
-  resumePolling();
+  let disconnected = false;
   port.onDisconnect.addListener(() => {
+    disconnected = true;
     panels.delete(port);
     if (!panels.size) { clearTimeout(pollTimer); pollTimer = null; }
   });
+  const sender = port.sender;
+  if (sender.id !== chrome.runtime.id || !sender.documentId) { port.disconnect(); return; }
+  const key = panelSessionKey(sender.documentId);
+  chrome.storage.session.get(key).then(result => {
+    if (disconnected) return;
+    if (result[key] !== true) { port.disconnect(); return; }
+    panels.add(port);
+    resumePolling();
+  }, () => { if (!disconnected) port.disconnect(); });
 });
 chrome.downloads.onChanged.addListener(async change => {
   if (!['complete','interrupted'].includes(change.state?.current)) return;

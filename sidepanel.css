@@ -83,3 +83,18 @@ header h1{min-width:0;overflow-wrap:anywhere}
   .call-people>div{grid-template-columns:minmax(0,1fr);gap:3px}
   .call-people dd{padding-left:19px}
 }
+
+.lock-screen{min-height:100vh;display:flex;align-items:flex-start;justify-content:center;padding:24px 12px}
+.lock-card{width:100%;max-width:380px;padding:20px;border:1px solid #41434b;border-radius:14px;background:#22242b;box-shadow:0 12px 30px #0005}
+.lock-icon{display:block;width:52px;height:52px;margin:0 auto 12px}
+.lock-card h1{text-align:center;margin:0 0 20px;font-size:19px}
+.capture-preview{display:grid;gap:7px;margin:0 0 20px;padding:12px;border:1px solid #484950;border-radius:9px;color:#9698a1}
+.capture-preview legend{padding:0 5px;font-weight:600}
+.capture-preview select,.capture-preview button{width:100%;min-width:0;padding:8px;border:1px solid #484950;border-radius:6px;background:#303138;color:#a6a7ad;cursor:default}
+.capture-cursor{display:flex;align-items:center;gap:7px;margin:5px 0}
+#panel-unlock{display:grid;gap:8px}
+#panel-password{width:100%;min-width:0;padding:10px;border:1px solid #777982;border-radius:6px;background:#14151a;color:#fff}
+#panel-unlock-submit{padding:10px;border:0;border-radius:6px;background:#d72b3f;color:white;font-weight:700;cursor:pointer}
+#panel-unlock-submit:disabled{opacity:.6;cursor:wait}
+#panel-password:focus-visible,#panel-unlock-submit:focus-visible{outline:2px solid #ffabb4;outline-offset:2px}
+#panel-lock-status{min-height:1em;margin:0;color:#ffabb4}

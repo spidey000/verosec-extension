@@ -3,13 +3,35 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Verosec</title>
+  <title>Captura de pantalla</title>
   <link rel="stylesheet" href="sidepanel.css">
   <script defer src="environments.js"></script>
   <script defer src="call-metadata.js"></script>
-  <script defer src="sidepanel.js"></script>
+  <script defer src="panel-lock.js"></script>
 </head>
 <body>
+  <main class="lock-screen">
+    <section class="lock-card" aria-labelledby="lock-title">
+      <img class="lock-icon" src="icons/aperture-128.png" alt="">
+      <h1 id="lock-title">Captura de pantalla</h1>
+      <fieldset class="capture-preview" disabled>
+        <legend>Opciones de captura</legend>
+        <label for="capture-preview-mode">Modo</label>
+        <select id="capture-preview-mode"><option>Ventana activa</option><option>Pestaña activa</option><option>Pantalla completa</option></select>
+        <label for="capture-preview-format">Formato</label>
+        <select id="capture-preview-format"><option>PNG</option><option>JPG</option></select>
+        <label class="capture-cursor"><input id="capture-preview-cursor" type="checkbox"> Incluir cursor</label>
+        <button id="capture-preview-button" type="button">Capturar</button>
+      </fieldset>
+      <form id="panel-unlock">
+        <label for="panel-password">Contraseña</label>
+        <input id="panel-password" type="password" required inputmode="numeric" maxlength="4" autocapitalize="off" spellcheck="false">
+        <button id="panel-unlock-submit" type="submit">Desbloquear</button>
+        <p id="panel-lock-status" role="alert"></p>
+      </form>
+    </section>
+  </main>
+  <template id="panel-content">
   <header>
     <div class="logo" aria-hidden="true">V</div>
     <h1>Verosec</h1>
@@ -121,5 +143,6 @@
       </div>
     </article>
   </main>
+  </template>
 </body>
 </html>
