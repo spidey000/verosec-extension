@@ -18,7 +18,7 @@ const CALL_FIELDS = Object.freeze({
   audio_channel:'Canal',
   recorder:'Grabadora',
 });
-const DEFAULT_FILENAME_FIELDS = Object.freeze(['audio_start_time', 'ani']);
+const DEFAULT_FILENAME_FIELDS = Object.freeze(['audio_start_time', 'duration', 'personal_name']);
 const FILENAME_FIELDS_KEY = 'filenameFields';
 
 function normalizeCallMetadata(candidate) {
