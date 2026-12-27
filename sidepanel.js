@@ -6,6 +6,7 @@ let environment, API, state = {active:null, operations:[]}, stateRequest = 0, se
 let changingRowPick = false;
 let tab = 'active', view = 'list', historyItems = null, historyLoading = false, listMarkup;
 let detailId = null, detailData = null, detailQueue = null, detailRequest = null, detailTimer = null, detailStateMarkup, estimateTimer = null;
+let dailyCallGoal = DEFAULT_SHIFT_GOAL, shiftHistoryReady = false;
 
 async function panelMessage(type, fields = {}) {
   const result = await chrome.runtime.sendMessage({type, environment, ...fields, panelSessionId});
@@ -201,6 +202,27 @@ function sameCall(a, b) {
   return a?.tabId === b?.tabId && a?.streamId === b?.streamId;
 }
 
+function renderShiftGoal() {
+  const count = $('shift-goal-count'), status = $('shift-goal-status');
+  const progress = shiftHistoryReady ? shiftProgress(state.operations, dailyCallGoal) : null;
+  const label = `${progress?.completed ?? '—'} / ${dailyCallGoal}`;
+  let message = 'Consultando mis llamadas…';
+  if (progress) {
+    const {completed, projected, phase, tone} = progress;
+    if (completed >= dailyCallGoal) message = 'Objetivo alcanzado';
+    else if (phase === 'before') message = 'El turno empieza a las 09:00';
+    else if (phase === 'after') message = `Turno terminado · faltan ${dailyCallGoal - completed}`;
+    else if (projected === null) message = 'Calculando el ritmo · primeros 30 min';
+    else {
+      const pace = {green:'Buen ritmo', yellow:'Cerca del objetivo', red:'Ritmo insuficiente'}[tone];
+      message = `${phase === 'lunch' ? 'Pausa · ' : ''}${pace} · Previsión: ${projected}`;
+    }
+  }
+  $('shift-goal').dataset.tone = progress?.tone ?? 'neutral';
+  if (count.textContent !== label) count.textContent = label;
+  if (status.textContent !== message) status.textContent = message;
+}
+
 async function refreshState() {
   const request = ++stateRequest;
   try {
@@ -219,6 +241,8 @@ async function refreshState() {
       showStatus('row-pick-status');
     }
     state = fresh;
+    shiftHistoryReady = true;
+    renderShiftGoal();
     renderActive();
     if (view === 'list') renderList();
     else refreshDetailState();
@@ -759,6 +783,37 @@ async function initFilenameSettings() {
   });
 }
 
+async function initShiftGoalSettings() {
+  const form = $('shift-goal-form'), input = $('shift-goal-input'), save = form.querySelector('button');
+  const status = $('settings-status');
+  function apply(value) {
+    dailyCallGoal = isShiftGoal(value) ? value : DEFAULT_SHIFT_GOAL;
+    input.value = dailyCallGoal;
+    save.disabled = true;
+    renderShiftGoal();
+  }
+  apply((await chrome.storage.local.get(SHIFT_GOAL_KEY))[SHIFT_GOAL_KEY]);
+  input.disabled = false;
+  const updateSave = () => { save.disabled = !isShiftGoal(input.valueAsNumber) || input.valueAsNumber === dailyCallGoal; };
+  input.addEventListener('input', updateSave);
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const value = input.valueAsNumber;
+    if (!isShiftGoal(value) || value === dailyCallGoal) return;
+    save.disabled = true;
+    try {
+      await chrome.storage.local.set({[SHIFT_GOAL_KEY]:value});
+      apply(value);
+      status.textContent = 'Objetivo guardado.';
+    } catch (error) {
+      status.textContent = error.message;
+    } finally { updateSave(); }
+  });
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes[SHIFT_GOAL_KEY]) apply(changes[SHIFT_GOAL_KEY].newValue);
+  });
+}
+
 async function initPanel() {
   environment = await selectedEnvironment();
   API = ENVIRONMENTS[environment].origin;
@@ -791,6 +846,7 @@ async function initPanel() {
     stopEstimates();
   }, {once:true});
   initFilenameSettings().catch(error => { $('settings-status').textContent = error.message; });
+  initShiftGoalSettings().catch(error => { $('settings-status').textContent = error.message; });
   checkHealth();
   setInterval(checkHealth, 30000);
   if (tab === 'history') loadHistory();
