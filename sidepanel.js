@@ -8,7 +8,7 @@ let tab = 'active', view = 'list', historyItems = null, historyLoading = false, 
 let detailId = null, detailData = null, detailQueue = null, detailRequest = null, detailTimer = null, detailStateMarkup, estimateTimer = null;
 
 async function panelMessage(type, fields = {}) {
-  const result = await chrome.runtime.sendMessage({type, environment, ...fields});
+  const result = await chrome.runtime.sendMessage({type, environment, ...fields, panelSessionId});
   if (result?.error) throw new Error(result.error);
   return result;
 }
@@ -751,7 +751,7 @@ async function initPanel() {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && changes.environment) location.reload();
   });
-  const port = chrome.runtime.connect({name:'verosec-panel'});
+  const port = chrome.runtime.connect({name:`verosec-panel:${panelSessionId}`});
   window.addEventListener('pagehide', () => {
     port.disconnect();
     cancelDetailLoad();

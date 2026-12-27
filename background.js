@@ -1265,25 +1265,46 @@ const PLAYER_MESSAGES = new Set(['verint-ready','verint-selection','verint-manif
 async function verifyPanelPassword(password) {
   if (typeof password !== 'string' || password.length !== 4 || !/^[0-9]{4}$/.test(password)) return false;
   const config = globalThis.VEROSEC_PANEL_ACCESS;
-  if (!config || config.salt?.length !== 16 || config.hash?.length !== 32) return false;
+  if (!config || config.salt?.length !== 16 || config.hash?.length !== 32) throw new Error('Verificador de PIN no configurado.');
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
   const result = new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2', hash:'SHA-256', salt:config.salt, iterations:600000}, key, 256));
   let difference = 0;
   for (let i = 0; i < result.length; i++) difference |= result[i] ^ config.hash[i];
   return difference === 0;
 }
-const panelSessionKey = documentId => `panel-unlocked:${documentId}`;
+const PANEL_PORT_PREFIX = 'verosec-panel:';
+const panelSessionKey = sessionId => `panel-unlocked:${sessionId}`;
+const isPanelSessionId = value => typeof value === 'string' && value.length === 36 &&
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
 async function authorizePanel(message, sender) {
-  if (sender.id !== chrome.runtime.id || !sender.documentId) throw new Error('Panel bloqueado.');
-  const key = panelSessionKey(sender.documentId);
+  const {panelSessionId} = message;
+  if (sender.id !== chrome.runtime.id || !isPanelSessionId(panelSessionId)) {
+    if (message.type === 'UNLOCK_PANEL') return {unlockError:'context'};
+    throw new Error('Panel bloqueado.');
+  }
+  const key = panelSessionKey(panelSessionId);
   if (message.type === 'UNLOCK_PANEL') {
-    if (!await verifyPanelPassword(message.password)) return {error:'Contraseña incorrecta.'};
-    await chrome.storage.session.set({[key]:true});
+    try {
+      if (!await verifyPanelPassword(message.password)) return {unlockError:'pin'};
+    } catch (error) {
+      console.warn('Error al verificar el PIN del panel:', error.message);
+      return {unlockError:'verification'};
+    }
+    try {
+      await chrome.storage.session.set({[key]:true});
+    } catch (error) {
+      console.warn('Error al guardar la autorización del panel:', error.message);
+      return {unlockError:'session'};
+    }
     return {ok:true};
   }
   if (message.type === 'LOCK_PANEL') {
     await chrome.storage.session.remove(key);
-    for (const port of panels) if (port.sender.documentId === sender.documentId) port.disconnect();
+    for (const port of panels) {
+      if (port.name !== PANEL_PORT_PREFIX + panelSessionId) continue;
+      removePanelPort(port);
+      port.disconnect();
+    }
     return {ok:true};
   }
   if ((await chrome.storage.session.get(key))[key] !== true) throw new Error('Panel bloqueado.');
@@ -1306,17 +1327,19 @@ chrome.runtime.onMessage.addListener((message,sender,sendResponse) => {
     }
   }
 });
+function removePanelPort(port) {
+  if (panels.delete(port) && !panels.size) { clearTimeout(pollTimer); pollTimer = null; }
+}
 chrome.runtime.onConnect.addListener(port => {
-  if (port.name !== 'verosec-panel' || port.sender?.url !== chrome.runtime.getURL('sidepanel.html')) return;
+  if (!port.name.startsWith(PANEL_PORT_PREFIX) || port.sender?.url !== chrome.runtime.getURL('sidepanel.html')) return;
+  const sessionId = port.name.slice(PANEL_PORT_PREFIX.length);
+  if (port.sender.id !== chrome.runtime.id || !isPanelSessionId(sessionId)) { port.disconnect(); return; }
   let disconnected = false;
   port.onDisconnect.addListener(() => {
     disconnected = true;
-    panels.delete(port);
-    if (!panels.size) { clearTimeout(pollTimer); pollTimer = null; }
+    removePanelPort(port);
   });
-  const sender = port.sender;
-  if (sender.id !== chrome.runtime.id || !sender.documentId) { port.disconnect(); return; }
-  const key = panelSessionKey(sender.documentId);
+  const key = panelSessionKey(sessionId);
   chrome.storage.session.get(key).then(result => {
     if (disconnected) return;
     if (result[key] !== true) { port.disconnect(); return; }
