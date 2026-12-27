@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="sidepanel.css">
   <script defer src="environments.js"></script>
   <script defer src="call-metadata.js"></script>
+  <script defer src="shift-goal.js"></script>
   <script defer src="panel-lock.js"></script>
 </head>
 <body>
@@ -33,13 +34,20 @@
   </main>
   <template id="panel-content">
   <header>
-    <div class="logo" aria-hidden="true">V</div>
-    <h1>Verosec</h1>
-    <span id="version" role="status"></span>
-    <span id="health" aria-hidden="true"></span>
-    <button id="settings-btn" class="icon-button" type="button" aria-label="Ajustes" aria-haspopup="dialog" aria-controls="settings-dialog" title="Ajustes">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m9 3-.8 2.4-2.4.8-2.1-.7-1.6 2.7 1.7 1.7v3.2l-1.7 1.7 1.6 2.7 2.4-.7 2.1 1.2.8 2.5h3.2l.8-2.5 2.4-1.2 2.4.7 1.6-2.7-1.7-1.7V9.9l1.7-1.7-1.6-2.7-2.1.7-2.4-.8L12.5 3Z" transform="translate(1 0)"/></svg>
-    </button>
+    <div class="header-bar">
+      <div class="logo" aria-hidden="true">V</div>
+      <h1>Verosec</h1>
+      <span id="version" role="status"></span>
+      <span id="health" aria-hidden="true"></span>
+      <button id="settings-btn" class="icon-button" type="button" aria-label="Ajustes" aria-haspopup="dialog" aria-controls="settings-dialog" title="Ajustes">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m9 3-.8 2.4-2.4.8-2.1-.7-1.6 2.7 1.7 1.7v3.2l-1.7 1.7 1.6 2.7 2.4-.7 2.1 1.2.8 2.5h3.2l.8-2.5 2.4-1.2 2.4.7 1.6-2.7-1.7-1.7V9.9l1.7-1.7-1.6-2.7-2.1.7-2.4-.8L12.5 3Z" transform="translate(1 0)"/></svg>
+      </button>
+    </div>
+    <div id="shift-goal" class="shift-goal" role="group" aria-labelledby="shift-goal-label">
+      <span id="shift-goal-label">Llamadas realizadas</span>
+      <strong id="shift-goal-count">—</strong>
+      <span id="shift-goal-status">Consultando mis llamadas…</span>
+    </div>
   </header>
   <dialog id="settings-dialog" aria-labelledby="settings-title">
     <div class="settings-content">
@@ -58,6 +66,12 @@
         <button class="secondary" type="submit" disabled>Guardar entorno</button>
         <p id="environment-origin" class="small muted"></p>
         <p class="small muted">El cambio solo afecta a los nuevos envíos. Los ya preparados conservan su destino.</p>
+      </form>
+      <form id="shift-goal-form">
+        <label for="shift-goal-input">Objetivo diario de llamadas</label>
+        <input id="shift-goal-input" type="number" min="1" max="9999" step="1" required disabled>
+        <button class="secondary" type="submit" disabled>Guardar objetivo</button>
+        <p class="small muted">Turno 09:00–18:00 (Madrid), comida 14:00–15:00. Cuenta las llamadas recibidas por Verosec desde este navegador en el entorno seleccionado.</p>
       </form>
       <form id="filename-form">
         <fieldset id="filename-fields" disabled>

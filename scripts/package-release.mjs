@@ -22,7 +22,7 @@ try {
     ...manifest.content_scripts.flatMap(({js, css}) => [...(js ?? []), ...(css ?? [])]),
     ...Object.values(manifest.icons), ...Object.values(manifest.action.default_icon),
     'environments.js', 'call-metadata.js', 'offscreen.html', 'offscreen.js',
-    'panel-access.js', 'panel-lock.js', 'sidepanel.css', 'sidepanel.js',
+    'panel-access.js', 'panel-lock.js', 'sidepanel.css', 'sidepanel.js', 'shift-goal.js',
     'quick-upload.html', 'quick-upload.js',
   ]);
   const output = resolve(process.argv[2] ?? '.');
