@@ -37,11 +37,15 @@ function player(scripts = [source]) {
   let selected = [];
   let allRows = [];
   let objectUrlSequence = 0;
-  let headers = [], notifyMutations;
+  let headers = [], elements = [];
+  const mutationCallbacks = [];
   const document = {
     documentElement: {},
+    createElement() {
+      return {style:{}, addEventListener() {}, setAttribute() {}, remove() {}};
+    },
     querySelectorAll(selector) {
-      if (selector === 'audio, video') return [];
+      if (selector === 'audio, video') return elements;
       if (selector === 'div[id^="RegularPlayerHeader-"][role="presentation"]') return headers;
       if (selector === '.verint-results-grid table.x-grid-item[data-recordid]') return allRows;
       return selected;
@@ -156,7 +160,7 @@ function player(scripts = [source]) {
   }
   const context = {
     MutationObserver: class {
-      constructor(callback) { notifyMutations = () => callback([{addedNodes:[]}]); }
+      constructor(callback) { mutationCallbacks.push(callback); }
       observe() {}
     },
     window, document, location, XMLHttpRequest:MockXHR, URL:ContextURL, Request, Headers, TextDecoder, TextEncoder,
@@ -191,6 +195,7 @@ function player(scripts = [source]) {
     },
     connection() { return {channels, transfers}; },
     showRows,
+    showMedia(...media) { elements = media; },
     select(...indexes) { selected = indexes.map(index => allRows[index]); },
     showHeaders(...values) {
       headers = values.map(({label, aria, visible = true, id}) => ({
@@ -199,10 +204,11 @@ function player(scripts = [source]) {
         querySelector: () => aria ? {getAttribute: () => `Datos de interacción. start time ${aria}.`} : null,
         querySelectorAll: () => label ? [{
           textContent:'Fecha/hora:',
+          before() {},
           nextElementSibling:{textContent:label, matches: selector => selector === 'label.widget_header_normal'},
         }] : [],
       }));
-      notifyMutations();
+      for (const callback of mutationCallbacks) callback(headers.map(target => ({target, addedNodes:[target]})));
     },
     request(url, init) {
       const key = url instanceof Request ? url.url : String(url);
@@ -320,6 +326,52 @@ test('a delayed manifest body cannot restore a previous selection', async () => 
 const firstHeaderRow = {audio_start_time:'26/12/2026 19:12:32', call_id:'first'};
 const secondHeaderRow = {audio_start_time:'26/12/2026 19:42:58', call_id:'second'};
 const headerMetadata = hook => hook.messages.filter(message => message.type === 'verint-metadata');
+
+test('al engancharse tarde identifica el audio que ya suena y no la fila seleccionada', async () => {
+  const hook = player([source, bridge]);
+  hook.showRows(firstHeaderRow, secondHeaderRow);
+  hook.showHeaders({id:1, label:secondHeaderRow.audio_start_time});
+  const url = 'https://player.test/current.mp3';
+  const playing = {tagName:'AUDIO', currentSrc:url, paused:false, duration:60};
+  hook.showMedia(playing, {tagName:'AUDIO', currentSrc:'https://player.test/other.mp3', paused:true});
+  await hook.install();
+  await flush();
+  const events = hook.messages.filter(message => message.type === 'verint-media');
+  assert.equal(events.length, 1);
+  assert.equal(events[0].url, url);
+  assert.equal(events[0].fields.call_id, 'second');
+  assert.equal(events[0].duration, 60);
+});
+
+test('la recuperación no elige al azar entre dos audios en reproducción', async () => {
+  const hook = player([source, bridge]);
+  hook.showMedia(...['first', 'second'].map(id => ({
+    tagName:'AUDIO', currentSrc:`https://player.test/${id}.wav`, paused:false,
+  })));
+  await hook.install();
+  await flush();
+  assert.equal(hook.messages.some(message => message.type === 'verint-media'), false);
+});
+
+for (const readable of [true, false]) {
+  test(`el blob anterior al enganche ${readable ? 'conserva la descarga' : 'ofrece la grabación en directo'}`, async () => {
+    const hook = player([source, bridge]);
+    const url = 'blob:https://player.test/old-player';
+    const element = {tagName:'AUDIO', currentSrc:url, paused:false, duration:42};
+    hook.showMedia(element);
+    await hook.install();
+    if (readable) hook.finishFetch(url, 'audio', {headers:{'Content-Type':'audio/mpeg'}});
+    else hook.failFetch(url, 'MediaSource no descargable');
+    await flush();
+    const media = hook.messages.find(message => message.type === 'verint-media');
+    assert.equal(media.kind, readable ? 'blob' : 'stream');
+    assert.equal(media.url, readable ? url : '');
+    if (readable) assert.match(media.captureId, /^cap-/);
+    hook.fireMediaEvent(element, 'ended');
+    await flush();
+    assert.ok(hook.messages.some(message => message.type === 'verint-media-ended' && message.streamId === media.streamId));
+  });
+}
 
 async function loadHeaderManifest(hook, id) {
   const request = hook.request(manifestUrl(id));

@@ -15,12 +15,44 @@ function worker() {
       sidePanel:{setPanelBehavior:async () => {}}, action:{onClicked:listener}, alarms:{create() {},onAlarm:listener},
       runtime:{onMessage:{addListener(fn) { context.onMessage = fn; }},onConnect:listener,onInstalled:listener,onStartup:listener},
       downloads:{onChanged:listener}, tabs:{onRemoved:listener,onUpdated:listener,onActivated:listener},
+      scripting:{executeScript:async () => []},
       storage:{local:{get:async () => ({})}},
     }});
-  vm.runInContext(`${read('environments.js')}\n${read('call-metadata.js')}\n${read('background.js').replace(/\nprocessUploads\(\);\nresumePolling\(\);\s*$/, '')}\n`, context);
+  vm.runInContext(`${read('environments.js')}\n${read('call-metadata.js')}\n${read('panel-access.js')}\n${read('background.js').replace(/\nprocessUploads\(\);\nresumePolling\(\);\s*$/, '')}\n`, context);
   return context;
 }
 const run = (context, code) => vm.runInContext(code, context);
+
+test('abrir el panel conecta con documentos de Verint existentes, no con iframes externos', async () => {
+  const context = worker();
+  const result = await run(context, `
+    let current, scripts = [];
+    getTabState = async () => current;
+    setTabState = async (_, value) => { current = value; };
+    broadcast = () => {};
+    chrome.tabs.query = async () => [{id:1,url:verintUrl}];
+    chrome.scripting.executeScript = async ({target,files}) => {
+      if (!files) return [
+        {frameId:0,documentId:'parent',result:{url:verintUrl,hasMetadata:true}},
+        {frameId:1,documentId:'player',result:{url:'https://example.vsdpro.local/'}},
+        {frameId:2,documentId:'unrelated',result:{url:'https://unrelated.example/'}},
+      ];
+      scripts.push([files[0], ...target.documentIds]);
+      if (files.includes('page-hook.js')) await recordPlayerEvent({
+        type:'verint-media', mediaSequence:1, streamId:'playing', kind:'progressive',
+        url:verintUrl+'current.mp3', fields:{call_id:'current'}, duration:16,
+      }, {tab:{id:1},documentId:'player',frameId:1});
+    };
+    (async () => ({views:await Promise.all([getActiveMedia(),getActiveMedia()]),scripts}))();
+  `);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.scripts)), [
+    ['call-metadata.js','player'], ['bridge.js','parent','player'], ['page-hook.js','parent','player'],
+  ]);
+  assert.equal(result.views[0].active.streamId, 'playing');
+  assert.equal(result.views[1].active.totalSeconds, 16);
+  assert.equal(result.views[1].callMetadata.call_id, 'current');
+});
+
 
 function extraction(context) {
   run(context, `
@@ -39,6 +71,71 @@ function extraction(context) {
     const selection = {tabId:1,streamId:'call',environment:'dev',previousCall:true};
   `);
 }
+test('el botón en Verint no encola sin PIN ni si cambia la llamada antes de confirmar', async () => {
+  const context = worker(); extraction(context);
+  const result = await run(context, `
+    const session = {}, windows = [], notices = [];
+    const tab = {id:1,url:verintUrl,active:true};
+    getTabState = async () => ({
+      plan:{streamId:activeStream,kind:'file'},
+      documentId:'player', mediaSequence:1, selectionSequence:0,
+      metadata:{audio_start_time:'20/03/2026 01:02:03',ani:'600001000'},
+    });
+    chrome.storage.session = {
+      get:async k => ({[k]:session[k]}), set:async v => Object.assign(session,v), remove:async k => { delete session[k]; },
+    };
+    chrome.tabs.get = async () => tab;
+    chrome.tabs.sendMessage = async (_, m) => notices.push(m.message);
+    chrome.windows = {create:async ({url}) => windows.push(url)};
+    Object.assign(chrome.runtime, {id:'test', getURL:p=>'chrome-extension://test/'+p, sendMessage:async () => {}});
+    const origin = {id:'test',tab,url:verintUrl,documentId:'header'};
+    const send = (m,s) => new Promise(resolve => onMessage(m,s,resolve));
+    const click = () => send({type:'verint-quick-upload'}, origin);
+    const confirm = password => {
+      const url = windows.at(-1), requestId = new URL(url).searchParams.get('request');
+      return send({type:'QUICK_UPLOAD_CONFIRM',tabId:1,requestId,password}, {id:'test',url});
+    };
+    (async () => {
+      const mismatch = await send({type:'verint-quick-upload',displayedStart:'20/03/2026 01:04:03'}, origin);
+      const prompt = await click();
+      const wrong = await confirm('4235');
+      const jobsAfterWrong = saved.length;
+      activeStream = 'changed';
+      const changed = await confirm('4234');
+      const jobsAfterChange = saved.length;
+      await click();
+      const pending = confirm('4234');
+      await started;
+      release(new Blob(['synthetic']));
+      const accepted = await pending;
+      const duplicate = await click();
+      return {mismatch,prompt,wrong,changed,jobsAfterWrong,jobsAfterChange,accepted,duplicate,uploads,windows:windows.length,notices};
+    })();
+  `);
+  assert.match(result.mismatch.error, /fecha del reproductor/);
+  assert.match(result.prompt.message, /PIN/);
+  assert.equal(result.wrong.error, 'Contraseña incorrecta.');
+  assert.match(result.changed.error, /Cambió la llamada/);
+  assert.equal(result.jobsAfterWrong + result.jobsAfterChange, 0);
+  assert.match(result.accepted.message, /preparada/);
+  assert.match(result.duplicate.message, /preparada/);
+  assert.equal(result.uploads, 1);
+  assert.equal(result.windows, 2);
+});
+
+test('la subida desde Verint mantiene el mismo DASH al avanzar el audio de respaldo, no al sustituir el plan', async () => {
+  const context = worker();
+  run(context, `
+    const plan = {kind:'dash',streamId:'current'};
+    const state = {plan,documentId:'player',selectionSequence:1,mediaSequence:4};
+    const quick = {tabId:1,kind:'dash',streamId:'current',playerDocumentId:'player',selectionSequence:1,mediaSequence:3};
+    chrome.tabs.get = async () => ({id:1,url:verintUrl,active:true});
+    getTabState = async () => state;
+  `);
+  assert.equal((await run(context, 'readQuickCall(quick)')).plan.kind, 'dash');
+  await assert.rejects(run(context, "plan.kind='stream'; readQuickCall(quick)"), /Cambió la llamada/);
+});
+
 for (const [label, change] of [['pestaña','activeTab=2'],['llamada',"activeStream='other'"],['entorno',"target='production'"]]) {
   test(`cambiar de ${label} durante la descarga no guarda ni envía`, async () => {
     const context = worker(); extraction(context);
@@ -289,7 +386,11 @@ function playback(context) {
       '</Representation></AdaptationSet></Period></MPD>';
     chrome.tabs.query = async () => [{id:1,url:tabUrl}];
     chrome.runtime.getURL = file => 'chrome-extension://test/' + file;
-    chrome.scripting = {executeScript:async () => { manualNames++; return [{result:'nombre manual'}]; }};
+    chrome.scripting = {executeScript:async ({world}) => {
+      if (world === 'MAIN') return [];
+      manualNames++;
+      return [{result:'nombre manual'}];
+    }};
     getTabState = async () => current;
     setTabState = async (_, value) => { current = value; };
     broadcast = sendProgress = () => {};

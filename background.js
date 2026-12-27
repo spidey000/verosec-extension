@@ -687,6 +687,44 @@ async function activeVerintTab() {
   return tab?.id != null && isVerintPage(tab.url) ? tab : null;
 }
 
+const playerConnections = new Map();
+function connectOpenPlayer(tabId) {
+  const existing = playerConnections.get(tabId);
+  if (existing) return existing;
+  const connection = (async () => {
+    const target = {tabId, allFrames:true};
+    const probe = {target, world:'MAIN', func:() => ({
+      url:location.href,
+      hasMetadata:typeof callStartKey === 'function' && typeof normalizeCallMetadata === 'function',
+    })};
+    const frames = await chrome.scripting.executeScript(probe).catch(() =>
+      chrome.scripting.executeScript({...probe, target:{tabId}}));
+    if (!frames.some(frame => frame.frameId === 0 && isVerintHost(frame.result?.url))) return;
+    const allowed = frames.filter(frame => frame.documentId && isVerintHost(frame.result?.url));
+    const documentIds = allowed.map(frame => frame.documentId);
+    if (!documentIds.length) return;
+    const needsMetadata = allowed.filter(frame => !frame.result.hasMetadata).map(frame => frame.documentId);
+    if (needsMetadata.length) await chrome.scripting.executeScript({
+      target:{tabId, documentIds:needsMetadata}, world:'MAIN', files:['call-metadata.js'],
+    });
+    const documents = {tabId, documentIds};
+    await Promise.all([
+      chrome.scripting.executeScript({target:documents, files:['bridge.js']}),
+      chrome.scripting.executeScript({target:documents, world:'MAIN', files:['page-hook.js']}),
+    ]);
+  })().catch(error => {
+    if (playerConnections.get(tabId) === connection) playerConnections.delete(tabId);
+    console.warn('No se pudo conectar al reproductor abierto:', error.message);
+  });
+  playerConnections.set(tabId, connection);
+  return connection;
+}
+
+async function connectOpenVerintTabs() {
+  const tabs = await chrome.tabs.query({});
+  await Promise.all(tabs.filter(tab => tab.id != null && isVerintPage(tab.url)).map(tab => connectOpenPlayer(tab.id)));
+}
+
 async function confirmedCall(tabId, streamId) {
   const active = await activeVerintTab();
   const state = active?.id === tabId ? await getTabState(tabId) : null;
@@ -718,20 +756,21 @@ async function changeRowPick(message) {
     if (activeRowPick(state)) return;
     const rowPick = {id:crypto.randomUUID(), expires:Date.now() + 60_000};
     const response = await chrome.tabs.sendMessage(tabId, {type:'verint-start-row-pick', requestId:rowPick.id, expires:rowPick.expires}).catch(() => null);
-    if (!response?.ok) throw new Error('No se pudo activar la selección. Recarga Verint y vuelve a abrir la llamada.');
+    if (!response?.ok) throw new Error('No se pudo activar la selección. Vuelve a abrir el panel de la extensión.');
     state.rowPick = rowPick;
   }
   await setTabState(tabId, state);
   broadcast({type:'ACTIVE_UPDATED'});
 }
 
-async function handleTab(selection, localOnly = false) {
+async function handleTab(selection, localOnly = false, quick = null) {
   const {tabId, streamId, environment, previousCall, extractButtonPressedAt} = selection;
   if (busyTabs.has(tabId)) throw new Error('Ya se está preparando esta pestaña.');
   busyTabs.add(tabId);
   try {
     if (environment !== await selectedEnvironment()) throw new Error('El entorno cambió. Confirma de nuevo.');
-    const initial = await confirmedCall(tabId, streamId);
+    const readCall = quick ? () => readQuickCall(quick) : () => confirmedCall(tabId, streamId);
+    const initial = await readCall();
     if (activeRowPick(initial)) throw new Error('Selecciona una fila o cancela la selección antes de extraer.');
     const {plan, metadata, frameId} = initial;
     if (plan.kind === 'stream' && selection.allowMixedCapture !== true) {
@@ -740,7 +779,7 @@ async function handleTab(selection, localOnly = false) {
     const targetSelection = {...selection, frameId};
     const revalidate = async () => {
       if (environment !== await selectedEnvironment()) throw new Error('El entorno cambió. Confirma de nuevo.');
-      const current = await confirmedCall(tabId, streamId);
+      const current = await readCall();
       if (current.selectionSequence !== initial.selectionSequence || current.documentId !== initial.documentId ||
           current.plan.kind !== plan.kind || (plan.kind !== 'dash' && current.mediaSequence !== initial.mediaSequence)) {
         throw new Error('La selección del reproductor cambió. Confirma de nuevo.');
@@ -751,7 +790,8 @@ async function handleTab(selection, localOnly = false) {
       const existing = (await getOps()).find(op => op.streamId === streamId && operationEnvironment(op) === environment);
       if (existing) return reportExisting(selection, existing);
     }
-    const baseName = suggestCallFilename(metadata, await selectedFilenameFields()) || await requestName(tabId);
+    const baseName = suggestCallFilename(metadata, await selectedFilenameFields()) ||
+      (quick ? sanitizeName(`llamada-verint-${extractButtonPressedAt}`) : await requestName(tabId));
     if (!baseName) throw new Error('Indica un nombre para el archivo.');
     await revalidate();
     sendProgress(selection, {stage:'downloading', percent:0, method:plan.method || plan.kind || 'audio',
@@ -822,7 +862,11 @@ function reportExisting(selection, op) {
 async function getActiveMedia() {
   const tab = await activeVerintTab();
   if (!tab) return {active:null, mediaStatus:'outside'};
-  const state = await getTabState(tab.id);
+  let state = await getTabState(tab.id);
+  if (!state) {
+    await connectOpenPlayer(tab.id);
+    state = await getTabState(tab.id);
+  }
   const callMetadata = state?.metadata ?? null;
   if (!state?.plan) return {active:null, mediaStatus:state?.mediaStatus ?? 'not-connected', callMetadata};
   const {plan} = state;
@@ -1098,7 +1142,7 @@ function buildMediaPlan(message, authorization, streamId) {
     if (!isAllowedMediaUrl(url)) return null;
     const info = mediaInfo(url, mimeType);
     return {kind:'file', method:info.label, manifestUrl:url, authorization, streamId, initUrl:url,
-      fragmentUrls:[], totalSeconds:null, mimeType:info.mimeType};
+      fragmentUrls:[], totalSeconds:Number.isFinite(message.duration) ? message.duration : null, mimeType:info.mimeType};
   }
   return null;
 }
@@ -1149,7 +1193,7 @@ async function recordMediaEvent(message, {tabId, documentId, frameId}, state) {
     return;
   }
   const sameStream = state?.streamId === streamId && Boolean(state?.plan);
-  const metadata = sameStream ? state.metadata : null;
+  const metadata = (sameStream && state.metadata) || normalizeCallMetadata(message.fields);
   const next = {...(state?.documentId === documentId ? state : {}),
     documentId, frameId, mediaSequence,
     selectionSequence: state?.documentId === documentId && Number.isSafeInteger(state.selectionSequence) ? state.selectionSequence : 0,
@@ -1311,13 +1355,104 @@ async function authorizePanel(message, sender) {
   return panelAction(message);
 }
 
+const quickRequestKey = tabId => `quick-request:${tabId}`;
+const quickAccessKey = tabId => `quick-access:${tabId}`;
+const quickUrl = (tabId, requestId) => chrome.runtime.getURL(`quick-upload.html?tabId=${tabId}&request=${requestId}`);
+
+async function readQuickCall(quick) {
+  const tab = await chrome.tabs.get(quick.tabId);
+  const state = tab.active && isVerintPage(tab.url) ? await getTabState(tab.id) : null;
+  if (!state?.plan || state.plan.streamId !== quick.streamId || state.plan.kind !== quick.kind ||
+      state.documentId !== quick.playerDocumentId || state.selectionSequence !== quick.selectionSequence ||
+      (quick.kind !== 'dash' && state.mediaSequence !== quick.mediaSequence)) {
+    throw new Error('Cambió la llamada del reproductor. Pulsa «Subir a Verosec» en la llamada correcta.');
+  }
+  return state;
+}
+
+async function queueQuickUpload(quick) {
+  await handleTab({...quick, allowMixedCapture:quick.mixed}, false, quick);
+  return {message:'Llamada preparada para Verosec.'};
+}
+
+async function startQuickUpload(sender, displayedStart) {
+  const tabId = sender.tab.id;
+  const capture = pendingCaptures.get(tabId);
+  if (!sender.tab.active) throw new Error('Abre la pestaña de la llamada.');
+  if (capture) {
+    capture.resolve();
+    return {message:'Finalizando captura…'};
+  }
+  if (busyTabs.has(tabId)) throw new Error('Ya se está preparando esta pestaña.');
+  const state = await getTabState(tabId);
+  if (!state?.plan) throw new Error('Todavía no se ha identificado el audio. Reanuda la reproducción y vuelve a pulsar el botón.');
+  const recordedStart = callStartKey(state.metadata?.audio_start_time), visibleStart = callStartKey(displayedStart);
+  if (recordedStart && visibleStart && recordedStart !== visibleStart) {
+    throw new Error('La fecha del reproductor no coincide con el audio detectado. Espera a que se identifique la llamada.');
+  }
+  const quick = {
+    tabId, sourceDocumentId:sender.documentId, playerDocumentId:state.documentId,
+    selectionSequence:state.selectionSequence, mediaSequence:state.mediaSequence, streamId:state.plan.streamId, kind:state.plan.kind,
+    environment:await selectedEnvironment(), mixed:state.plan.kind === 'stream',
+    extractButtonPressedAt:new Date().toISOString(),
+  };
+  const accessKey = quickAccessKey(tabId);
+  const pinRequired = (await chrome.storage.session.get(accessKey))[accessKey] !== sender.documentId;
+  if (!pinRequired && !quick.mixed) return queueQuickUpload(quick);
+  const requestId = crypto.randomUUID();
+  await chrome.storage.session.set({[quickRequestKey(tabId)]:{...quick, requestId, pinRequired, expires:Date.now()+300_000}});
+  await chrome.windows.create({url:quickUrl(tabId, requestId), type:'popup', width:420, height:430});
+  return {message:pinRequired ? 'Introduce el PIN en la ventana de Verosec.' : 'Confirma la captura en la ventana de Verosec.'};
+}
+
+async function quickUploadPrompt(message, sender) {
+  const {tabId, requestId} = message;
+  if (sender.id !== chrome.runtime.id || !Number.isSafeInteger(tabId) || !isPanelSessionId(requestId) ||
+      sender.url !== quickUrl(tabId, requestId)) throw new Error('Solicitud de subida no válida.');
+  const key = quickRequestKey(tabId);
+  const quick = (await chrome.storage.session.get(key))[key];
+  if (!quick || quick.requestId !== requestId || quick.expires <= Date.now()) {
+    throw new Error('La solicitud caducó. Pulsa otra vez «Subir a Verosec» en Verint.');
+  }
+  if (message.type === 'QUICK_UPLOAD_INFO') {
+    return {pinRequired:quick.pinRequired, mixed:quick.mixed, environment:ENVIRONMENTS[quick.environment].label};
+  }
+  if (quick.pinRequired && !await verifyPanelPassword(message.password)) return {error:'Contraseña incorrecta.'};
+  if (quick.mixed && message.allowMixedCapture !== true) throw new Error('Confirma que quieres grabar el audio que queda por reproducir.');
+  await readQuickCall(quick);
+  const latest = (await chrome.storage.session.get(key))[key];
+  if (latest?.requestId !== requestId) throw new Error('Esta solicitud ya no está activa.');
+  if (quick.pinRequired) await chrome.storage.session.set({[quickAccessKey(tabId)]:quick.sourceDocumentId});
+  await chrome.storage.session.remove(key);
+  const notify = message => chrome.tabs.sendMessage(tabId, {type:'verint-quick-status', message},
+    {documentId:quick.sourceDocumentId}).catch(() => {});
+  try {
+    await notify(quick.mixed ? 'Grabando audio… Pulsa «Subir a Verosec» para detener la grabación.' : 'Preparando el audio…');
+    const result = await queueQuickUpload(quick);
+    await notify(result.message);
+    return result;
+  } catch (error) {
+    await notify(error.message);
+    throw error;
+  }
+}
+
 chrome.runtime.onMessage.addListener((message,sender,sendResponse) => {
   if (!message || message.target === 'offscreen') return;
   if (sender.url === chrome.runtime.getURL('sidepanel.html')) {
     authorizePanel(message, sender).then(sendResponse, error => sendResponse({error:error.message}));
     return true;
   }
+  if (message.type === 'QUICK_UPLOAD_INFO' || message.type === 'QUICK_UPLOAD_CONFIRM') {
+    quickUploadPrompt(message, sender).then(sendResponse, error => sendResponse({error:error.message}));
+    return true;
+  }
   if (sender.tab?.id != null && isVerintPage(sender.tab.url)) {
+    if (message.type === 'verint-quick-upload' && sender.id === chrome.runtime.id &&
+        sender.documentId && isVerintHost(sender.url)) {
+      startQuickUpload(sender, message.displayedStart).then(sendResponse, error => sendResponse({error:error.message}));
+      return true;
+    }
     if (ORDER_RESPONSE_TYPES.has(message.type)) {
       handlePageOrderMessage(message, sender);
       return;
@@ -1357,6 +1492,7 @@ chrome.downloads.onChanged.addListener(async change => {
   } catch { /* The offscreen document may already have released its URLs. */ }
 });
 function clearPlayer(id) {
+  playerConnections.delete(id);
   const capture = pendingCaptures.get(id);
   if (capture) {
     pendingCaptures.delete(id);
@@ -1364,15 +1500,26 @@ function clearPlayer(id) {
     offscreenMessage('STOP_CAPTURE', {key:capture.key, discard:true}).catch(() => {});
   }
   serializePlayerEvent(id, async () => {
-    await chrome.storage.session.remove(await tabKey(id));
+    await chrome.storage.session.remove([await tabKey(id), quickRequestKey(id), quickAccessKey(id)]);
     broadcast({type:'ACTIVE_UPDATED'});
   });
 }
 chrome.tabs.onRemoved.addListener(clearPlayer);
-chrome.tabs.onActivated.addListener(() => broadcast({type:'ACTIVE_UPDATED'}));
+chrome.tabs.onActivated.addListener(({tabId}) => {
+  broadcast({type:'ACTIVE_UPDATED'});
+  (async () => {
+    const tab = await chrome.tabs.get(tabId);
+    if (isVerintPage(tab.url) && !await getTabState(tabId)) await connectOpenPlayer(tabId);
+  })().catch(() => { /* The activated tab may already have closed. */ });
+});
 chrome.tabs.onUpdated.addListener((id, change) => { if (change.status === 'loading') clearPlayer(id); });
 chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === 'verosec-poll') { resumePolling(); processUploads(); } });
-chrome.runtime.onInstalled.addListener(() => { processUploads(); resumePolling(); });
-chrome.runtime.onStartup.addListener(() => { processUploads(); resumePolling(); });
+function startExtension() {
+  processUploads();
+  resumePolling();
+  connectOpenVerintTabs().catch(error => console.warn('No se pudieron consultar las pestañas de Verint:', error.message));
+}
+chrome.runtime.onInstalled.addListener(startExtension);
+chrome.runtime.onStartup.addListener(startExtension);
 processUploads();
 resumePolling();
