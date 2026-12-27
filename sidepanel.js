@@ -6,7 +6,7 @@ let environment, API, state = {active:null, operations:[]}, stateRequest = 0, se
 let changingRowPick = false;
 let tab = 'active', view = 'list', historyItems = null, historyLoading = false, listMarkup;
 let detailId = null, detailData = null, detailQueue = null, detailRequest = null, detailTimer = null, detailStateMarkup, estimateTimer = null;
-let dailyCallGoal = DEFAULT_SHIFT_GOAL, dailyCallScaleMax = DEFAULT_SHIFT_VISUAL_MAX;
+let dailyCallGoal = DEFAULT_SHIFT_GOAL, dailyCallScaleMax = DEFAULT_SHIFT_VISUAL_MAX, showShiftTracker = false;
 let localShiftReady = false, shiftHistory, shiftHistoryRequest, shiftHistoryAttempt, latestShiftAnalytics;
 let shiftSegments = [], filledSegments = 0, hourlyChartKey;
 let listScrollTop = 0;
@@ -240,6 +240,7 @@ function paintShiftSegments(real, expected) {
 }
 
 function renderShiftGoal() {
+  if (!showShiftTracker) return;
   const shift = shiftWindow(), before = shift.wallTime < SHIFT_START;
   const history = shiftHistory?.start === shift.start ? shiftHistory : null;
   const data = before || localShiftReady || history ?
@@ -331,7 +332,7 @@ function initShiftPopover() {
 }
 
 async function refreshShiftHistory() {
-  if (document.hidden || shiftHistoryRequest) return;
+  if (!showShiftTracker || document.hidden || shiftHistoryRequest) return;
   const shift = shiftWindow();
   if (shift.wallTime < SHIFT_START || (shiftHistoryAttempt?.start === shift.start && shift.now - shiftHistoryAttempt.now < 30_000)) return;
   shiftHistoryAttempt = shift;
@@ -910,23 +911,30 @@ async function initFilenameSettings() {
 
 async function initShiftGoalSettings() {
   const form = $('shift-goal-form'), goalInput = $('shift-goal-input'), scaleInput = $('shift-scale-input');
-  const save = form.querySelector('button'), status = $('settings-status');
-  function apply(goal, scale) {
+  const visibleInput = $('shift-visible-input'), save = form.querySelector('button'), status = $('settings-status');
+  function apply(goal, scale, visible) {
+    const wasVisible = showShiftTracker;
     dailyCallGoal = isShiftGoal(goal) ? goal : DEFAULT_SHIFT_GOAL;
     dailyCallScaleMax = isShiftScale(scale) ? scale : DEFAULT_SHIFT_VISUAL_MAX;
+    showShiftTracker = visible !== false;
     goalInput.value = dailyCallGoal;
     scaleInput.value = dailyCallScaleMax;
+    visibleInput.checked = showShiftTracker;
     save.disabled = true;
-    initShiftSegments();
-    renderShiftGoal();
+    $('shift-goal').hidden = !showShiftTracker;
+    if (showShiftTracker) {
+      initShiftSegments();
+      renderShiftGoal();
+      if (!wasVisible) refreshShiftHistory();
+    } else closeShiftPopover();
   }
-  const stored = await chrome.storage.local.get([SHIFT_GOAL_KEY, SHIFT_SCALE_KEY]);
-  apply(stored[SHIFT_GOAL_KEY], stored[SHIFT_SCALE_KEY]);
-  goalInput.disabled = scaleInput.disabled = false;
+  const stored = await chrome.storage.local.get([SHIFT_GOAL_KEY, SHIFT_SCALE_KEY, SHIFT_VISIBILITY_KEY]);
+  apply(stored[SHIFT_GOAL_KEY], stored[SHIFT_SCALE_KEY], stored[SHIFT_VISIBILITY_KEY]);
+  goalInput.disabled = scaleInput.disabled = visibleInput.disabled = false;
   const updateSave = () => {
     const goal = goalInput.valueAsNumber, scale = scaleInput.valueAsNumber;
     save.disabled = !isShiftGoal(goal) || !isShiftScale(scale) ||
-      (goal === dailyCallGoal && scale === dailyCallScaleMax);
+      (goal === dailyCallGoal && scale === dailyCallScaleMax && visibleInput.checked === showShiftTracker);
   };
   form.addEventListener('input', updateSave);
   form.addEventListener('submit', async event => {
@@ -935,16 +943,20 @@ async function initShiftGoalSettings() {
     if (save.disabled || !isShiftGoal(goal) || !isShiftScale(scale)) return;
     save.disabled = true;
     try {
-      await chrome.storage.local.set({[SHIFT_GOAL_KEY]:goal, [SHIFT_SCALE_KEY]:scale});
-      apply(goal, scale);
+      const visible = visibleInput.checked;
+      await chrome.storage.local.set({[SHIFT_GOAL_KEY]:goal, [SHIFT_SCALE_KEY]:scale, [SHIFT_VISIBILITY_KEY]:visible});
+      apply(goal, scale, visible);
       status.textContent = 'Ajustes de rendimiento guardados.';
     } catch (error) {
       status.textContent = error.message;
     } finally { updateSave(); }
   });
   chrome.storage.onChanged.addListener((changes, area) => {
-    const goal = changes[SHIFT_GOAL_KEY], scale = changes[SHIFT_SCALE_KEY];
-    if (area === 'local' && (goal || scale)) apply(goal ? goal.newValue : dailyCallGoal, scale ? scale.newValue : dailyCallScaleMax);
+    const goal = changes[SHIFT_GOAL_KEY], scale = changes[SHIFT_SCALE_KEY], visible = changes[SHIFT_VISIBILITY_KEY];
+    if (area === 'local' && (goal || scale || visible)) {
+      apply(goal ? goal.newValue : dailyCallGoal, scale ? scale.newValue : dailyCallScaleMax,
+        visible ? visible.newValue : showShiftTracker);
+    }
   });
 }
 
@@ -980,7 +992,6 @@ async function initPanel() {
     stopEstimates();
     closeShiftPopover();
   }, {once:true});
-  initShiftSegments();
   initShiftPopover();
   initFilenameSettings().catch(error => { $('settings-status').textContent = error.message; });
   initShiftGoalSettings().catch(error => { $('settings-status').textContent = error.message; });
