@@ -61,7 +61,7 @@ function extraction(context) {
     const audio = new Promise(resolve => { release = resolve; });
     selectedEnvironment = async () => target;
     chrome.tabs.query = async () => [{id:activeTab,url:verintUrl}];
-    getTabState = async () => ({plan:{streamId:activeStream}, metadata:{audio_start_time:'20/03/2026 01:02:03',ani:'600001000'}});
+    getTabState = async () => ({plan:{streamId:activeStream}, metadata:{audio_start_time:'20/03/2026 01:02:03',duration:'00:42',personal_name:'Ana'}});
     getOps = async () => saved;
     insertOperation = async op => { saved.push(op); return null; };
     sendProgress = broadcast = () => {};
@@ -79,7 +79,7 @@ test('el botón en Verint no encola sin PIN ni si cambia la llamada antes de con
     getTabState = async () => ({
       plan:{streamId:activeStream,kind:'file'},
       documentId:'player', mediaSequence:1, selectionSequence:0,
-      metadata:{audio_start_time:'20/03/2026 01:02:03',ani:'600001000'},
+      metadata:{audio_start_time:'20/03/2026 01:02:03',duration:'00:42',personal_name:'Ana',ani:'600001000'},
     });
     chrome.storage.session = {
       get:async k => ({[k]:session[k]}), set:async v => Object.assign(session,v), remove:async k => { delete session[k]; },
@@ -109,7 +109,7 @@ test('el botón en Verint no encola sin PIN ni si cambia la llamada antes de con
       release(new Blob(['synthetic']));
       const accepted = await pending;
       const duplicate = await click();
-      return {mismatch,prompt,wrong,changed,jobsAfterWrong,jobsAfterChange,accepted,duplicate,uploads,windows:windows.length,notices};
+      return {mismatch,prompt,wrong,changed,jobsAfterWrong,jobsAfterChange,accepted,duplicate,uploads,windows:windows.length,filename:saved[0].userFilename};
     })();
   `);
   assert.match(result.mismatch.error, /fecha del reproductor/);
@@ -121,6 +121,7 @@ test('el botón en Verint no encola sin PIN ni si cambia la llamada antes de con
   assert.match(result.duplicate.message, /preparada/);
   assert.equal(result.uploads, 1);
   assert.equal(result.windows, 2);
+  assert.equal(result.filename, '20260320-010203_00_42_Ana');
 });
 
 test('la subida desde Verint mantiene el mismo DASH al avanzar el audio de respaldo, no al sustituir el plan', async () => {
@@ -278,11 +279,13 @@ test('fuera de la tabla confirmada no se reutilizan datos, y un campo ausente ma
   const get = () => run(context,'getActiveMedia()');
   await run(context, `event('selection')`);
   await run(context, `event('manifest')`);
-  await run(context, `event('metadata',{fields:{audio_start_time:'02/01/2030 03:04:05',ani:'600001001',personal_name:'Ana',authorization:'ignored'}})`);
+  await run(context, `event('metadata',{fields:{audio_start_time:'02/01/2030 03:04:05',duration:'02:17',ani:'600001001',personal_name:'Ana María',authorization:'ignored'}})`);
+  assert.equal((await get()).active.suggestedName,'20300102-030405_02_17_Ana_María');
+  assert.deepEqual({...((await get()).callMetadata)}, {audio_start_time:'02/01/2030 03:04:05',duration:'02:17',ani:'600001001',personal_name:'Ana María'});
+  await run(context, `chrome.storage.local.get = async () => ({filenameFields:['audio_start_time','ani']})`);
   assert.equal((await get()).active.suggestedName,'20300102-030405_600001001');
-  assert.deepEqual({...((await get()).callMetadata)}, {audio_start_time:'02/01/2030 03:04:05',ani:'600001001',personal_name:'Ana'});
   await run(context, `chrome.storage.local.get = async () => ({filenameFields:['personal_name','personal_name','authorization']})`);
-  assert.equal((await get()).active.suggestedName,'Ana');
+  assert.equal((await get()).active.suggestedName,'Ana_María');
   await run(context, `chrome.storage.local.get = async () => ({filenameFields:['recorder']})`);
   assert.equal((await get()).active.suggestedName,'');
   await run(context, `chrome.storage.local.get = async () => ({filenameFields:[]})`);
@@ -433,7 +436,7 @@ for (const scenario of ['guardar', 'cancelar', 'cambiar llamada', 'Escape']) {
           await event('manifest', other);
         }
         deliver({type:'verint-row-picked', requestId, ...('${scenario}' === 'Escape' ?
-          {cancelled:true} : {fields:{call_id:'123', ani:'600000002', audio_start_time:'26/12/2026 19:42:58'}})});
+          {cancelled:true} : {fields:{call_id:'123', ani:'600000002', audio_start_time:'26/12/2026 19:42:58', duration:'01:04', personal_name:'Ana'}})});
         await playerEvents.get(1);
         if ('${scenario}' === 'guardar') await event('metadata', {fields:{call_id:'auto'}});
         const state = await getActiveMedia();
@@ -446,7 +449,7 @@ for (const scenario of ['guardar', 'cancelar', 'cambiar llamada', 'Escape']) {
     assert.equal(result.lastOrder, 'verint-stop-row-pick');
     if (scenario === 'guardar') {
       assert.equal(result.metadata.call_id, '123');
-      assert.equal(result.filename, '20261226-194258_600000002');
+      assert.equal(result.filename, '20261226-194258_01_04_Ana');
     } else assert.equal(result.metadata, null);
   });
 }
