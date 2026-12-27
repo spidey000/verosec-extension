@@ -1,11 +1,16 @@
-# Verint Audio a Verosec 2.8.0
+# Captura de pantalla · Verosec
 
 ## Cargar la extensión en Chrome 120 o posterior
 
 1. Descarga el ZIP de la versión más reciente desde [Releases](https://github.com/spidey000/verosec-extension/releases) y descomprímelo.
 2. Abre `chrome://extensions` y activa **Modo de desarrollador**.
 3. Pulsa **Cargar descomprimida** y selecciona la carpeta que contiene `manifest.json`.
-4. Recarga Verint y pulsa el icono de la extensión para abrir el panel.
+4. Recarga Verint y pulsa el icono de diafragma para abrir el panel.
+5. Introduce la contraseña de acceso. Las opciones de captura son una vista previa inactiva; al desbloquear aparece el panel de Verosec. Si cierras el panel, tendrás que volver a introducir la contraseña.
+
+El PIN de distribución es `4234`, el mismo en Dev y Producción. Es un bloqueo local del panel, no sustituye la autenticación del servidor.
+
+Para preparar un release, ejecuta `node scripts/package-release.mjs /ruta/al/directorio-de-salida` desde el repositorio. El empaquetador verifica que el hash corresponda al PIN de distribución antes de crear el ZIP. El ZIP no incluye herramientas de preparación ni el PIN en claro.
 
 ## Enviar el audio de una llamada
 
