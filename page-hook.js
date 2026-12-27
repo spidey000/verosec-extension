@@ -1,5 +1,8 @@
 (() => {
   'use strict';
+  const installed = Symbol.for('verosec.player');
+  if (globalThis[installed]) return;
+  globalThis[installed] = true;
   const xhrPrototype = XMLHttpRequest.prototype;
   const xhrOpen = xhrPrototype.open;
   const xhrSetHeader = xhrPrototype.setRequestHeader;
@@ -109,7 +112,7 @@
     return {mimeType: MIME_BY_EXTENSION[audioExtension(parsed)] || clean || 'application/octet-stream'};
   }
 
-  function reportAudio({url = '', streamId: explicitStreamId = '', kind = 'progressive', mimeType = '', playlistText = '', source = '', captureId = '', authorization = '', duration = null, trackMimes}) {
+  function reportAudio({url = '', streamId: explicitStreamId = '', kind = 'progressive', mimeType = '', playlistText = '', source = '', captureId = '', authorization = '', duration = null, trackMimes, fields}) {
     const identity = captureId ? `capture:${captureId}` : (url || `stream:${explicitStreamId}`);
     if (!identity || identity === 'stream:') return;
     const effectiveAuthorization = authorization || mediaAuthorization.get(identity) || '';
@@ -121,7 +124,7 @@
     const streamId = explicitStreamId || (parsed ? identifyStream(parsed) : '') || mediaStreamId(url || captureId || identity);
     send({
       type: 'verint-media', url, streamId, mediaSequence: ++mediaSequence, kind, mimeType, playlistText,
-      source, captureId, authorization: effectiveAuthorization, trackMimes,
+      source, captureId, authorization: effectiveAuthorization, trackMimes, fields,
       duration: Number.isFinite(duration) ? duration : null,
     });
   }
@@ -216,15 +219,21 @@
     if (!start || start === selection.previousHeaderStart ||
         (selection.headerStart && selection.headerStart !== start)) return;
     selection.headerStart = start;
+    const fields = headerRowFields(start);
+    if (!fields) return;
+    selection.metadata = {fields};
+    sendMetadata(selection.metadata);
+  }
+
+  function headerRowFields(start) {
+    if (!start) return null;
     let matched;
     for (const row of document.querySelectorAll(gridRow)) {
       if (rowStart(row) !== start) continue;
-      if (matched) return;
+      if (matched) return null;
       matched = row;
     }
-    if (!matched) return;
-    selection.metadata = {fields: readRowFields(matched)};
-    sendMetadata(selection.metadata);
+    return matched ? readRowFields(matched) : null;
   }
 
   function pickRow(event) {
@@ -509,17 +518,18 @@
     reportAudio({url, authorization: '', kind: 'blob', mimeType: known.mimeType || mimeType, source: 'blob', captureId: known.id});
   }
 
-  function inspectMediaElement(element) {
+  function inspectMediaElement(element, recovering = false) {
     if (!element) return;
     const info = mediaElementSource(element);
     if (!info) return;
     const duration = Number.isFinite(element.duration) ? element.duration : null;
+    const fields = recovering ? headerRowFields(playerHeaderStart()) : undefined;
     if (info.stream) {
       const streamId = 'stream-' + hashText(String(info.stream.id || 'default'));
       const signature = `${mediaGeneration}|stream|${streamId}`;
       if (mediaElementSources.get(element) === signature) return;
       mediaElementSources.set(element, signature);
-      reportAudio({url: '', streamId, authorization: '', kind: 'stream', mimeType: 'audio/webm', source: 'srcObject', duration});
+      reportAudio({streamId, kind:'stream', mimeType:'audio/webm', source:'srcObject', duration, fields});
       return;
     }
     const parsed = parseUrl(info.src);
@@ -529,20 +539,59 @@
     mediaElementSources.set(element, signature);
     if (parsed.protocol === 'blob:' || parsed.protocol === 'data:') {
       const dataMime = parsed.protocol === 'data:' ? /^data:([^;,]+)/i.exec(parsed.href)?.[1] || '' : '';
-      const known = capturesByUrl.get(parsed.href) || ensureUrlCapture(parsed.href, dataMime);
+      let known = capturesByUrl.get(parsed.href);
+      if (recovering && !known && parsed.protocol === 'blob:') {
+        recoverBlob(element, parsed, signature, duration);
+        return;
+      }
+      known ||= ensureUrlCapture(parsed.href, dataMime);
       if (known.kind === 'mse') {
         const entry = captures.get(known.id);
         reportMse(entry, duration);
       } else {
-        reportAudio({url: parsed.href, authorization: '', kind: 'blob', mimeType: known.mimeType || dataMime, source: 'blob', captureId: known.id, duration});
+        reportAudio({url:parsed.href, kind:'blob', mimeType:known.mimeType || dataMime, source:'blob', captureId:known.id, duration, fields});
       }
       return;
     }
     if (isHlsUrl(parsed)) {
-      reportAudio({url: parsed.href, authorization: '', kind: 'hls', mimeType: 'application/vnd.apple.mpegurl', source: 'element', duration});
+      reportAudio({url:parsed.href, kind:'hls', mimeType:'application/vnd.apple.mpegurl', source:'element', duration, fields});
     } else {
-      reportAudio({url: parsed.href, authorization: '', kind: 'progressive', mimeType: mediaInfoFrom(parsed.href, '').mimeType, source: 'element', duration});
+      reportAudio({url:parsed.href, kind:'progressive', mimeType:mediaInfoFrom(parsed.href, '').mimeType, source:'element', duration, fields});
     }
+  }
+
+  async function recoverBlob(element, url, signature, duration) {
+    const generation = mediaGeneration, sequence = mediaSequence;
+    let mimeType = '', readable = false;
+    try {
+      const response = await originalFetch.call(window, url.href);
+      readable = response.ok;
+      mimeType = normalizeMime(response.headers.get('content-type'));
+      response.body?.cancel().catch(() => {});
+    } catch { /* An already-open MediaSource is not a downloadable Blob. */ }
+    if (element.ended || element.isConnected === false || mediaGeneration !== generation || mediaSequence !== sequence ||
+        mediaElementSources.get(element) !== signature || mediaElementSource(element)?.src !== url.href) return;
+    const fields = headerRowFields(playerHeaderStart());
+    if (readable) {
+      const known = ensureUrlCapture(url.href, mimeType);
+      reportAudio({url:url.href, kind:'blob', mimeType, source:'blob', captureId:known.id, duration, fields});
+    } else {
+      reportAudio({streamId:elementStreamId(element), kind:'stream', mimeType:'audio/webm', source:'element', duration, fields});
+    }
+  }
+
+  function scanCurrentMedia() {
+    const elements = document.querySelectorAll('audio, video');
+    let playing, paused;
+    for (const element of elements) {
+      if (element.ended || !mediaElementSource(element)) continue;
+      if (element.paused === false) {
+        if (playing) return;
+        playing = element;
+      } else if (element.currentTime > 0) paused = paused === undefined ? element : null;
+    }
+    const current = playing || paused;
+    if (current) inspectMediaElement(current, true);
   }
 
   function scanMedia(root) {
@@ -586,13 +635,12 @@
         if (document.documentElement) observer.observe(document.documentElement, {
           childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['aria-label'],
         });
-        scanMedia(document);
       };
       if (document.documentElement) observe();
-      else if (typeof document.addEventListener === 'function') document.addEventListener('DOMContentLoaded', observe, {once: true});
+      else document.addEventListener('DOMContentLoaded', () => { observe(); scanCurrentMedia(); }, {once:true});
     } catch {}
   }
-  scanMedia(document);
+  scanCurrentMedia();
 
   function captureMedia(request, authorization, status, readBody, contentType, readBuffer) {
     if (request.kind === 'stream' && request.streamId && request.selectionSequence === selectionSequence &&
@@ -884,11 +932,15 @@
   }
 
   const ready = () => window.postMessage({source: 'verint-audio-exporter', type: 'ready'}, location.origin);
+  let acceptingPort = true;
   window.addEventListener('message', event => {
-    if (port || event.source !== window || event.origin !== location.origin ||
+    if (event.source !== window || event.origin !== location.origin ||
         event.data?.source !== 'verint-audio-bridge') return;
-    if (event.data.type === 'probe') { ready(); return; }
-    if (event.data.type !== 'port' || !event.ports[0]) return;
+    if (event.data.type === 'probe') { acceptingPort = true; ready(); return; }
+    if (!acceptingPort || event.data.type !== 'port' || !event.ports[0]) return;
+    acceptingPort = false;
+    const reconnecting = Boolean(port);
+    port?.close?.();
     port = event.ports[0];
     port.onmessage = event => {
       const data = event?.data;
@@ -899,6 +951,11 @@
     };
     for (const item of pendingMessages) port.postMessage(item);
     pendingMessages.length = 0;
+    if (reconnecting) {
+      mediaGeneration++;
+      reportedMedia.clear();
+      scanCurrentMedia();
+    }
   });
   ready();
 })();

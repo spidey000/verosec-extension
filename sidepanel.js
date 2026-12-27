@@ -208,8 +208,8 @@ async function refreshState() {
 
 const mediaMessages = {
   outside:'Abre la pestaña de Verint.',
-  'not-connected':'Sin conexión con el reproductor. Recarga Verint y vuelve a abrir la llamada.',
-  waiting:'Reproductor conectado. Abre o reproduce una llamada.',
+  'not-connected':'No se pudo conectar al reproductor. Vuelve a abrir el panel de la extensión.',
+  waiting:'Reproductor conectado. Si la llamada está en pausa, reanuda el audio.',
   loading:'Leyendo manifiesto…',
   unreadable:'No se pudo leer la respuesta de audio.',
   unsupported:'Formato de audio no compatible.',
@@ -547,7 +547,7 @@ async function runCallAction(download) {
   const {tabId, streamId} = active, fields = {tabId, streamId};
   if (!download) fields.extractButtonPressedAt = new Date().toISOString();
   if (active.mixedCapture) {
-    if (!confirm('Solo se puede capturar el audio que reproduce la pestaña. Puede estar mezclado y no conservar las pistas originales. ¿Continuar?')) return;
+    if (!confirm('Se grabará el audio de la pestaña desde este momento. No se recuperará lo que ya sonó y no se conservan las pistas originales. ¿Continuar?')) return;
     fields.allowMixedCapture = true;
   }
   const previousCall = !download && $('previous-call').checked;

@@ -23,6 +23,7 @@ try {
     ...Object.values(manifest.icons), ...Object.values(manifest.action.default_icon),
     'environments.js', 'call-metadata.js', 'offscreen.html', 'offscreen.js',
     'panel-access.js', 'panel-lock.js', 'sidepanel.css', 'sidepanel.js',
+    'quick-upload.html', 'quick-upload.js',
   ]);
   const output = resolve(process.argv[2] ?? '.');
   mkdirSync(output, {recursive:true});

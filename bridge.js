@@ -1,4 +1,75 @@
 (() => {
+  const installed = Symbol.for('verosec.bridge');
+  if (globalThis[installed]) return;
+  globalThis[installed] = true;
+
+  const playerHeader = 'div[id^="RegularPlayerHeader-"][role="presentation"]';
+  const quickControl = '[data-verosec-quick-control]';
+  let quickButton, quickStatus;
+  function showQuickStatus(text) {
+    if (quickStatus) quickStatus.textContent = text;
+    if (quickButton) quickButton.disabled = false;
+  }
+
+  function placeQuickUpload() {
+    const dates = [];
+    for (const header of document.querySelectorAll(playerHeader)) {
+      if (!header.getClientRects().length) continue;
+      for (const label of header.querySelectorAll('label.widget_header_bold')) {
+        if (label.textContent.trim() === 'Fecha/hora:') { dates.push(label); break; }
+      }
+    }
+    if (dates.length !== 1) {
+      quickButton?.remove();
+      quickStatus?.remove();
+      return;
+    }
+    const [date] = dates;
+    if (!quickButton) {
+      quickButton = document.createElement('button');
+      quickButton.type = 'button';
+      quickButton.setAttribute('data-verosec-quick-control','button');
+      quickButton.textContent = 'Subir a Verosec';
+      quickButton.style.cssText = 'margin-inline-end:8px;padding:3px 8px;cursor:pointer;white-space:nowrap';
+      quickStatus = document.createElement('span');
+      quickStatus.setAttribute('data-verosec-quick-control','status');
+      quickStatus.setAttribute('role','status');
+      quickStatus.style.cssText = 'margin-inline-end:8px;white-space:normal';
+      quickButton.addEventListener('click', async event => {
+        if (!event.isTrusted) return;
+        event.stopPropagation();
+        quickButton.disabled = true;
+        quickStatus.textContent = 'Preparando…';
+        try {
+          const dateLabel = quickStatus.nextElementSibling;
+          const displayedStart = dateLabel?.nextElementSibling?.textContent.trim().replace(/\s+/g,' ');
+          const result = await chrome.runtime.sendMessage({type:'verint-quick-upload', displayedStart});
+          showQuickStatus(result?.error || result?.message || 'No se pudo iniciar la subida.');
+        } catch { showQuickStatus('No se pudo conectar con la extensión.'); }
+      });
+    }
+    if (quickStatus.nextSibling !== date || quickButton.nextSibling !== quickStatus) date.before(quickButton, quickStatus);
+  }
+
+  if (typeof MutationObserver === 'function') {
+    const hasHeader = node => node.matches?.(playerHeader) || node.querySelector?.(playerHeader);
+    const observer = new MutationObserver(records => {
+      if (!chrome.runtime?.id) { observer.disconnect(); return; }
+      if (records.some(({target, addedNodes, removedNodes}) => target.closest?.(playerHeader) ||
+          target.parentElement?.closest?.(playerHeader) ||
+          Array.prototype.some.call(addedNodes || [], hasHeader) ||
+          Array.prototype.some.call(removedNodes || [], hasHeader))) {
+        placeQuickUpload();
+      }
+    });
+    const observe = () => {
+      for (const old of document.querySelectorAll(quickControl)) old.remove?.();
+      observer.observe(document.documentElement, {subtree:true, childList:true, characterData:true, attributes:true, attributeFilter:['class','style','hidden']});
+      placeQuickUpload();
+    };
+    if (document.documentElement) observe();
+    else document.addEventListener('DOMContentLoaded', observe, {once:true});
+  }
   const allowedTypes = new Set([
     'verint-selection', 'verint-manifest', 'verint-manifest-error', 'verint-auth', 'verint-metadata',
     'verint-media', 'verint-media-ended', 'verint-media-chunk', 'verint-media-complete',
@@ -39,7 +110,12 @@
   }
 
   chrome.runtime.onMessage?.addListener((message, sender, sendResponse) => {
-    if (!message || !orderTypes.has(message.type) || sender?.id !== chrome.runtime.id) return;
+    if (!message || sender?.id !== chrome.runtime.id) return;
+    if (message.type === 'verint-quick-status') {
+      showQuickStatus(message.message);
+      return;
+    }
+    if (!orderTypes.has(message.type)) return;
     if (message.type.endsWith('row-pick')) {
       if (!port) return;
       port.postMessage({type:message.type.slice(7), requestId:message.requestId, expires:message.expires});
