@@ -916,7 +916,7 @@ async function initShiftGoalSettings() {
     const wasVisible = showShiftTracker;
     dailyCallGoal = isShiftGoal(goal) ? goal : DEFAULT_SHIFT_GOAL;
     dailyCallScaleMax = isShiftScale(scale) ? scale : DEFAULT_SHIFT_VISUAL_MAX;
-    showShiftTracker = visible !== false;
+    showShiftTracker = visible === true;
     goalInput.value = dailyCallGoal;
     scaleInput.value = dailyCallScaleMax;
     visibleInput.checked = showShiftTracker;
