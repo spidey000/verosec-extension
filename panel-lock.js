@@ -1,6 +1,7 @@
 'use strict';
 // Chrome may omit sender.documentId for its native side panel.
 const panelSessionId = crypto.randomUUID();
+(() => {
 const captureButton = document.getElementById('capture-btn');
 const captureStatus = document.getElementById('capture-status');
 const settingsButton = document.getElementById('capture-settings-btn');
@@ -12,7 +13,7 @@ const unlockButton = document.getElementById('panel-unlock-submit');
 const status = document.getElementById('panel-lock-status');
 let checking = false, capturing = false, unlocked = false;
 const unlockMessages = new Map([
-  ['pin', 'Contraseña incorrecta.'],
+  ['pin', 'No válido.'],
   ['context', 'No se pudo abrir la aplicación.'],
   ['verification', 'No se pudo abrir la aplicación.'],
   ['session', 'No se pudo abrir la aplicación.'],
@@ -85,3 +86,4 @@ window.addEventListener('pagehide', () => {
   if (unlocked) chrome.runtime.sendMessage({type:'LOCK_PANEL', panelSessionId}).catch(() => {});
 });
 window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
+})();

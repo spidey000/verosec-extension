@@ -1,15 +1,15 @@
 {
   "manifest_version": 3,
   "name": "Captura de pantalla",
-  "version": "2.13.0",
+  "version": "2.13.1",
   "minimum_chrome_version": "120",
   "description": "Captura de pantalla y gestión de llamadas.",
-  "icons": {"16":"icons/aperture-16.png","32":"icons/aperture-32.png","48":"icons/aperture-48.png","128":"icons/aperture-128.png"},
+  "icons": {"16":"icons/camera-16.png","32":"icons/camera-32.png","48":"icons/camera-48.png","128":"icons/camera-128.png"},
   "permissions": ["activeTab", "scripting", "storage", "alarms", "offscreen", "sidePanel", "downloads", "tabCapture"],
   "host_permissions": ["<all_urls>"],
   "background": {"service_worker": "background.js"},
   "side_panel": {"default_path": "sidepanel.html"},
-  "action": {"default_title": "Abrir Captura de pantalla", "default_icon":{"16":"icons/aperture-16.png","32":"icons/aperture-32.png","48":"icons/aperture-48.png","128":"icons/aperture-128.png"}},
+  "action": {"default_title": "Abrir Captura de pantalla", "default_icon":{"16":"icons/camera-16.png","32":"icons/camera-32.png","48":"icons/camera-48.png","128":"icons/camera-128.png"}},
   "content_scripts": [
     {"matches": ["https://*.securitasdirect.local/*", "http://*.securitasdirect.local/*", "https://*.securitasdirect.2.local/*", "http://*.securitasdirect.2.local/*", "https://*.vsdpro.local/*", "http://*.vsdpro.local/*"], "js": ["call-metadata.js", "page-hook.js"], "world": "MAIN", "run_at": "document_start", "all_frames": true},
     {"matches": ["https://*.securitasdirect.local/*", "http://*.securitasdirect.local/*", "https://*.securitasdirect.2.local/*", "http://*.securitasdirect.2.local/*", "https://*.vsdpro.local/*", "http://*.vsdpro.local/*"], "js": ["bridge.js"], "world": "ISOLATED", "run_at": "document_start", "all_frames": true}
