@@ -1,9 +1,9 @@
 'use strict';
 
 const SHIFT_GOAL_KEY = 'dailyCallGoal';
-const DEFAULT_SHIFT_GOAL = 70;
+const DEFAULT_SHIFT_GOAL = 65;
 const SHIFT_SCALE_KEY = 'dailyCallScaleMax';
-const DEFAULT_SHIFT_VISUAL_MAX = 100;
+const DEFAULT_SHIFT_VISUAL_MAX = 65;
 const SHIFT_START = 9 * 3600;
 const LUNCH_START = 14 * 3600;
 const LUNCH_END = 15 * 3600;
