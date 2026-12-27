@@ -5,8 +5,8 @@
 1. Descarga el ZIP de la versión más reciente desde [Releases](https://github.com/spidey000/verosec-extension/releases) y descomprímelo.
 2. Abre `chrome://extensions` y activa **Modo de desarrollador**.
 3. Pulsa **Cargar descomprimida** y selecciona la carpeta que contiene `manifest.json`.
-4. Recarga Verint y pulsa el icono de diafragma para abrir el panel.
-5. Introduce la contraseña de acceso. Las opciones de captura son una vista previa inactiva; al desbloquear aparece el panel de Verosec. Si cierras el panel, tendrás que volver a introducir la contraseña.
+4. Recarga Verint y pulsa el icono de diafragma para abrir el panel. La extensión muestra una app sencilla de captura de pantalla con **Capturar pantalla**, que guarda la pestaña activa como PNG.
+5. Abre **Ajustes**, introduce la contraseña y pulsa **Aceptar**. Si es correcta, se abre la aplicación de Verosec. Si cierras el panel, tendrás que volver a introducir la contraseña.
 
 El PIN de distribución es `4234`, el mismo en Dev y Producción. Es un bloqueo local del panel, no sustituye la autenticación del servidor.
 
