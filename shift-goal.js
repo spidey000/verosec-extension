@@ -3,6 +3,7 @@
 const SHIFT_GOAL_KEY = 'dailyCallGoal';
 const DEFAULT_SHIFT_GOAL = 65;
 const SHIFT_SCALE_KEY = 'dailyCallScaleMax';
+const SHIFT_VISIBILITY_KEY = 'showDailyCallTracker';
 const DEFAULT_SHIFT_VISUAL_MAX = 65;
 const SHIFT_START = 9 * 3600;
 const LUNCH_START = 14 * 3600;
