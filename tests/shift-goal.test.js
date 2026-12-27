@@ -5,11 +5,15 @@ const {join} = require('node:path');
 const {runInNewContext} = require('node:vm');
 
 const source = readFileSync(join(__dirname, '../shift-goal.js'), 'utf8');
-const {shiftProgress, isShiftGoal, goal} = runInNewContext(`${source}\n({shiftProgress,isShiftGoal,goal:DEFAULT_SHIFT_GOAL})`);
+const {shiftProgress, shiftWindow, fetchShiftHistory, isShiftGoal, goal} = runInNewContext(
+  `${source}\n({shiftProgress,shiftWindow,fetchShiftHistory,isShiftGoal,goal:DEFAULT_SHIFT_GOAL})`, {URLSearchParams},
+);
 const calls = (count, createdAt = '2026-01-21T08:25:00Z') => Array.from({length:count}, (_, index) => ({
   evaluationId:index + 1, state:'uploaded', createdAt:Date.parse(createdAt),
 }));
-const progress = (operations, time, target = goal) => ({...shiftProgress(operations, target, Date.parse(time))});
+const progress = (operations, time, target = goal, history = []) => ({
+  ...shiftProgress(operations, target, shiftWindow(Date.parse(time)), history),
+});
 
 test('la primera hora proyecta el ritmo a ocho horas; no exige llegar al objetivo al empezar', () => {
   const oneHour = '2026-01-21T09:00:00Z';
@@ -41,6 +45,35 @@ test('al cierre se cuentan más de 50 confirmadas, sin retiradas, duplicadas ni 
     {evaluationId:72,createdAt:Date.parse('2026-07-14T06:59:59Z')},
     {evaluationId:73,createdAt:Date.parse('2026-07-13T10:00:00Z')});
   assert.deepEqual(progress(operations, '2026-07-14T16:01:00Z'), {completed:69, projected:69, tone:'yellow', phase:'after'});
+});
+
+test('histórico completo de más de 200 evaluaciones: incluye otras instalaciones y no duplica Mis llamadas', async () => {
+  const end = '2026-07-14T16:01:00Z';
+  const shift = shiftWindow(Date.parse(end));
+  const remote = Array.from({length:213}, (_, index) => ({id:index+1, created_at:'2026-07-14 08:00:00'}));
+  remote.push({id:900, created_at:'2026-07-14T06:59:59Z'}, {id:901, created_at:'2026-07-14T16:00:00Z'});
+  const data = await fetchShiftHistory(async path => {
+    const url = new URL(path, 'https://test.invalid');
+    assert.equal(url.pathname, '/api/evaluations/history-range');
+    assert.equal(url.searchParams.get('start'), '2026-07-14T07:00:00.000Z');
+    assert.equal(url.searchParams.get('end'), '2026-07-14T16:00:00.000Z');
+    return remote;
+  }, shift);
+  assert.equal(data.complete, true);
+  const local = calls(1, '2026-07-14T08:00:00Z');
+  local.push({...local[0],evaluationId:999});
+  assert.equal(progress(local, end, goal, data.rows).completed, 214);
+});
+
+test('la lista antigua no se considera completa si se agota dentro del mismo día', async () => {
+  const shift = shiftWindow(Date.parse('2026-07-14T15:00:00Z'));
+  const api = async path => {
+    if (path.includes('history-range')) throw Object.assign(new Error('ruta no disponible'), {status:422});
+    assert.equal(path, '/api/evaluations?limit=200');
+    return Array.from({length:200}, (_, index) => ({id:index+1, created_at:'2026-07-14T10:00:00Z'}));
+  };
+  assert.equal((await fetchShiftHistory(api, shift)).complete, false);
+  assert.equal((await fetchShiftHistory(async path => (await api(path)).slice(0,199), shift)).complete, true);
 });
 
 test('el ajuste acepta objetivos enteros positivos dentro del límite del campo', () => {

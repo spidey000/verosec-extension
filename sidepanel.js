@@ -6,7 +6,7 @@ let environment, API, state = {active:null, operations:[]}, stateRequest = 0, se
 let changingRowPick = false;
 let tab = 'active', view = 'list', historyItems = null, historyLoading = false, listMarkup;
 let detailId = null, detailData = null, detailQueue = null, detailRequest = null, detailTimer = null, detailStateMarkup, estimateTimer = null;
-let dailyCallGoal = DEFAULT_SHIFT_GOAL, shiftHistoryReady = false;
+let dailyCallGoal = DEFAULT_SHIFT_GOAL, localShiftReady = false, shiftHistory, shiftHistoryRequest, shiftHistoryAttempt;
 
 async function panelMessage(type, fields = {}) {
   const result = await chrome.runtime.sendMessage({type, environment, ...fields, panelSessionId});
@@ -204,13 +204,19 @@ function sameCall(a, b) {
 
 function renderShiftGoal() {
   const count = $('shift-goal-count'), status = $('shift-goal-status');
-  const progress = shiftHistoryReady ? shiftProgress(state.operations, dailyCallGoal) : null;
+  const shift = shiftWindow(), before = shift.wallTime < SHIFT_START;
+  const history = shiftHistory?.start === shift.start ? shiftHistory : null;
+  const progress = before || localShiftReady || history?.rows ?
+    shiftProgress(state.operations, dailyCallGoal, shift, history?.rows) : null;
   const label = `${progress?.completed ?? '—'} / ${dailyCallGoal}`;
-  let message = 'Consultando mis llamadas…';
+  let message = 'Consultando el histórico…';
   if (progress) {
     const {completed, projected, phase, tone} = progress;
-    if (completed >= dailyCallGoal) message = 'Objetivo alcanzado';
-    else if (phase === 'before') message = 'El turno empieza a las 09:00';
+    if (phase === 'before') message = 'El turno empieza a las 09:00';
+    else if (!history?.complete) {
+      if (history?.failed) message = 'Histórico no disponible · recuento parcial';
+      else if (history) message = 'Histórico parcial · límite del servidor';
+    } else if (completed >= dailyCallGoal) message = 'Objetivo alcanzado';
     else if (phase === 'after') message = `Turno terminado · faltan ${dailyCallGoal - completed}`;
     else if (projected === null) message = 'Calculando el ritmo · primeros 30 min';
     else {
@@ -218,12 +224,30 @@ function renderShiftGoal() {
       message = `${phase === 'lunch' ? 'Pausa · ' : ''}${pace} · Previsión: ${projected}`;
     }
   }
-  $('shift-goal').dataset.tone = progress?.tone ?? 'neutral';
+  $('shift-goal').dataset.tone = history?.complete ? progress?.tone ?? 'neutral' : 'neutral';
   if (count.textContent !== label) count.textContent = label;
   if (status.textContent !== message) status.textContent = message;
 }
 
+async function refreshShiftHistory() {
+  if (document.hidden || shiftHistoryRequest) return;
+  const shift = shiftWindow();
+  if (shift.wallTime < SHIFT_START || (shiftHistoryAttempt?.start === shift.start && shift.now - shiftHistoryAttempt.now < 30_000)) return;
+  shiftHistoryAttempt = shift;
+  shiftHistoryRequest = fetchShiftHistory(path => api(path, {signal:AbortSignal.timeout(8000)}), shift);
+  try {
+    shiftHistory = {start:shift.start, ...await shiftHistoryRequest};
+  } catch {
+    const rows = shiftHistory?.start === shift.start ? shiftHistory.rows : [];
+    shiftHistory = {start:shift.start, rows, complete:false, failed:true};
+  } finally {
+    shiftHistoryRequest = null;
+    renderShiftGoal();
+  }
+}
+
 async function refreshState() {
+  refreshShiftHistory();
   const request = ++stateRequest;
   try {
     const fresh = await panelMessage('GET_STATE');
@@ -241,7 +265,7 @@ async function refreshState() {
       showStatus('row-pick-status');
     }
     state = fresh;
-    shiftHistoryReady = true;
+    localShiftReady = true;
     renderShiftGoal();
     renderActive();
     if (view === 'list') renderList();
