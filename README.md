@@ -6,7 +6,7 @@
 2. Abre `chrome://extensions` y activa **Modo de desarrollador**.
 3. Pulsa **Cargar descomprimida** y selecciona la carpeta que contiene `manifest.json`.
 4. Recarga Verint y pulsa el icono de diafragma para abrir el panel. La extensión muestra una app sencilla de captura de pantalla con **Capturar pantalla**, que guarda la pestaña activa como PNG.
-5. Abre **Ajustes**, introduce la contraseña y pulsa **Aceptar**. Si es correcta, se abre la aplicación de Verosec. Si cierras el panel, tendrás que volver a introducir la contraseña.
+5. Abre **Ajustes**, escribe el código en el campo sin etiqueta y pulsa **Aceptar**. Si es correcto, se abre la aplicación de Verosec. Si cierras el panel, tendrás que volver a introducirlo.
 
 El PIN de distribución es `4234`, el mismo en Dev y Producción. Es un bloqueo local del panel, no sustituye la autenticación del servidor.
 

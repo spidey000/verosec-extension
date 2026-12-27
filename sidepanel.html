@@ -14,7 +14,7 @@
   <main class="capture-screen">
     <section class="capture-card" aria-labelledby="capture-title">
       <header class="capture-header">
-        <img class="capture-icon" src="icons/aperture-128.png" alt="">
+        <img class="capture-icon" src="icons/camera-128.png" alt="">
         <h1 id="capture-title">Captura de pantalla</h1>
         <button id="capture-settings-btn" class="icon-button" type="button" aria-label="Ajustes" aria-haspopup="dialog" aria-controls="capture-settings-dialog" title="Ajustes">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m9 3-.8 2.4-2.4.8-2.1-.7-1.6 2.7 1.7 1.7v3.2l-1.7 1.7 1.6 2.7 2.4-.7 2.1 1.2.8 2.5h3.2l.8-2.5 2.4-1.2 2.4.7 1.6-2.7-1.7-1.7V9.9l1.7-1.7-1.6-2.7-2.1.7-2.4-.8L12.5 3Z" transform="translate(1 0)"/></svg>
@@ -33,8 +33,7 @@
         </button>
       </div>
       <div class="settings-content">
-        <label for="panel-password">Contraseña</label>
-        <input id="panel-password" type="password" required inputmode="numeric" maxlength="4" autocapitalize="off" spellcheck="false" autocomplete="off">
+        <input id="panel-password" type="password" required inputmode="numeric" maxlength="4" autocapitalize="off" spellcheck="false" autocomplete="off" aria-label="">
         <p id="panel-lock-status" class="status-line" role="alert"></p>
       </div>
       <footer class="settings-actions">
